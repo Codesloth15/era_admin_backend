@@ -770,6 +770,29 @@ test('a responder on the assigned team goes en route and then arrives, in that o
   await assert.rejects(s.service.markAssignmentArrived('responder', 'a1'), /en route before arriving/);
 });
 
+test('a responder on the assigned team resolves the incident; only the Command Center closes it', async () => {
+  const s = await responderSetup();
+  s.city().users.responder = { role: 'RESPONDER', agencyId: 'BFP', teamId: 'fireTeam', active: true };
+  s.city().users.otherResponder = { role: 'RESPONDER', agencyId: 'BFP', teamId: 'otherTeam', active: true };
+  s.data.incidents = { fire: { leadAgencyId: 'BFP', status: 'DISPATCHED', version: 3 } };
+  s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'ON_SCENE' } };
+  s.data.dispatch_assignments = { a1: { incidentId: 'fire', agencyId: 'BFP', teamId: 'fireTeam', status: 'ON_SCENE', assignedAt: 100 } };
+  await assert.rejects(s.service.resolveAssignment('otherResponder', 'a1'), /assigned team/);
+  await assert.rejects(s.service.resolveAssignment('fireAdmin', 'a1'), /assigned team/);
+  // Responders cannot use the agency administrator command route.
+  await assert.rejects(s.service.agencyDispatchCommand('responder', { action: 'close', incidentId: 'fire', expectedVersion: 3, status: 'RESOLVED' }), /Active agency administrator/);
+  assert.equal((await s.service.resolveAssignment('responder', 'a1')).message, 'Incident resolved. The Command Center will close it.');
+  const incident = s.data.incidents.fire;
+  assert.equal(incident.status, 'RESOLVED'); assert.equal(incident.resolvedBy, 'responder'); assert.equal(incident.resolvedByAgencyId, 'BFP');
+  assert.equal(incident.closedAt, undefined);
+  assert.equal(s.data.dispatch_assignments.a1.status, 'COMPLETED');
+  assert.equal(s.data.teams.fireTeam.status, 'AVAILABLE');
+  assert.ok(Object.values(s.data.incident_events.fire).some(event => event.type === 'INCIDENT_RESOLVED' && event.actorId === 'responder'));
+  await assert.rejects(s.service.resolveAssignment('responder', 'a1'), /already resolved/);
+  await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', expectedVersion: incident.version, status: 'CLOSED' }), /Only the Command Center can close/);
+  await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', expectedVersion: incident.version, status: 'CANCELLED' }), /already resolved/);
+});
+
 test('agency admins create Firebase responders in their own agency with no approval or password in data', async () => {
   const s = await responderSetup();
   const result = await s.service.createResponder('fireAdmin', 'bfp', { ...s.input, agencyId: 'PNP', uid: 'forged' });
@@ -1109,7 +1132,9 @@ test('agency admins dispatch through the backend with agency boundaries and atom
   s.city().users.policeAdmin = { role: 'AGENCY_ADMIN', agencyId: 'PNP', active: true, authProvisioned: true };
   assert.equal((await s.service.agencyDispatchData('policeAdmin', 'incidents')).data.police.status, 'RESOLVED');
   assert.equal((await s.service.agencyDispatchData('fireAdmin', 'incidents')).data.police.status, 'RESOLVED');
-  assert.equal(s.data.incidents.police.closedByAgencyId, 'BFP');
+  assert.equal(s.data.incidents.police.resolvedByAgencyId, 'BFP');
+  assert.equal(s.data.incidents.police.closedByAgencyId, undefined);
+  assert.equal(s.city().command_center.incident_feed.police.resolvedByAgencyId, 'BFP');
   s.data.incidents.unacknowledged = { leadAgencyId: 'BFP', status: 'RECEIVED', version: 1 };
   await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'unacknowledged', expectedVersion: 1, status: 'RESOLVED' }), /must dispatch one of its own teams/);
   s.city().agency.BFP.profile.active = false;

@@ -14,5 +14,7 @@ export function createResponseReportRouter(service) {
   // Then, in order: .../assignments/:id/en-route and .../assignments/:id/arrived
   router.post('/assignments/:id/en-route', controller.markAssignmentEnRoute);
   router.post('/assignments/:id/arrived', controller.markAssignmentArrived);
+  // Resolves the assignment's incident; only the Command Center closes it afterwards.
+  router.post('/assignments/:id/resolve', controller.resolveAssignment);
   return router;
 }

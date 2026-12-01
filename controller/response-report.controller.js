@@ -9,5 +9,6 @@ export function createResponseReportController(service) {
     acknowledgeAssignment: respond(req => service.acknowledgeAssignment(req.uid, req.params.id)),
     markAssignmentEnRoute: respond(req => service.markAssignmentEnRoute(req.uid, req.params.id)),
     markAssignmentArrived: respond(req => service.markAssignmentArrived(req.uid, req.params.id)),
+    resolveAssignment: respond(req => service.resolveAssignment(req.uid, req.params.id)),
   };
 }
