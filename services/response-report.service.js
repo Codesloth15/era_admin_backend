@@ -1,5 +1,5 @@
 import { CITY } from '../config/data-paths.js';
-import { fail, key, agencyInvolvedInIncident } from './rules/agency.rules.js';
+import { fail, key, agencyInvolvedInIncident, applyAgencyCommand } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
 
 // Structured answers for road-crash style reporting. Empty means not recorded; older reports have none.
@@ -281,6 +281,49 @@ function createResponseReports({ repo, id, now }) {
       });
       return { message: alreadyAcknowledged ? 'Assignment was already acknowledged.' : 'Assignment acknowledged.' };
     },
+    // Responder progress after acknowledging: Acknowledge → En route → Arrived (on scene).
+    async markAssignmentEnRoute(uid, assignmentId) {
+      return progressAssignment(uid, assignmentId, { from: 'ACKNOWLEDGED', to: 'EN_ROUTE', timeField: 'enRouteAt', byField: 'enRouteBy',
+        refused: 'Acknowledge the assignment before going en route.', repeated: 'Already marked en route.', done: 'Marked en route.' });
+    },
+    async markAssignmentArrived(uid, assignmentId) {
+      return progressAssignment(uid, assignmentId, { from: 'EN_ROUTE', to: 'ON_SCENE', timeField: 'arrivedAt', byField: 'arrivedBy',
+        refused: 'Mark the assignment en route before arriving.', repeated: 'Arrival was already recorded.', done: 'Arrival recorded.' });
+    },
+    // A responder on the assigned team marks the incident resolved: teams are released and the
+    // incident waits for the Command Center to close it.
+    async resolveAssignment(uid, assignmentId) {
+      assignmentId = key(assignmentId, 'assignment');
+      const timestamp = now();
+      const ids = { eventId: id(), auditId: id() };
+      await repo.transact('/', state => {
+        const user = operator(state, uid);
+        const assignment = state.dispatch_assignments?.[assignmentId];
+        if (user.role !== 'RESPONDER' || !user.teamId || !assignment || assignment.agencyId !== user.agencyId || assignment.teamId !== user.teamId) fail('Only a responder on the assigned team can resolve this incident.', 403);
+        const incident = state.incidents?.[assignment.incidentId];
+        return applyAgencyCommand(state, uid, { action: 'close', status: 'RESOLVED', incidentId: assignment.incidentId, expectedVersion: incident?.version || 0 }, ids, timestamp, user);
+      });
+      return { message: 'Incident resolved. The Command Center will close it.' };
+    },
   };
+  async function progressAssignment(uid, assignmentId, step) {
+    assignmentId = key(assignmentId, 'assignment');
+    const timestamp = now();
+    let repeated = false;
+    await repo.transact('/', state => {
+      const user = operator(state, uid);
+      const location = state.dispatch_assignments?.[assignmentId] ? state.dispatch_assignments : cityOf(state).command_center?.dispatch_assignments;
+      const assignment = location?.[assignmentId];
+      if (user.role !== 'RESPONDER' || !user.teamId || !assignment || assignment.agencyId !== user.agencyId || assignment.teamId !== user.teamId) fail('Only a responder on the assigned team can update this assignment.', 403);
+      if (assignment.status === step.to) { repeated = true; return state; }
+      if (assignment.status !== step.from) fail(step.refused, 409);
+      Object.assign(assignment, { status: step.to, [step.timeField]: timestamp, [step.byField]: uid });
+      // The team follows its assignment, but a team already released or made unavailable is left alone.
+      const team = state.teams?.[assignment.teamId];
+      if (team && ['DISPATCHED', 'EN_ROUTE', 'ON_SCENE'].includes(team.status)) Object.assign(team, { status: step.to, updatedAt: timestamp });
+      return state;
+    });
+    return { message: repeated ? step.repeated : step.done };
+  }
 }
 export { createResponseReports };

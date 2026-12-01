@@ -146,13 +146,26 @@ function agencyInvolvedInIncident(state, agencyId, incidentId, incident, assignm
   return Object.values(assignments).some(item => item?.incidentId === incidentId && item.isSimulation !== true
     && (item.agencyId === agencyId || teamAgency(item.teamId) === agencyId));
 }
-function applyAgencyCommand(state, uid, input, ids, timestamp) {
-  const user = requireAgencyDispatch(state, uid);
+// Resolving records who resolved (resolvedBy...); cancelling records closedBy... The Command
+// Center's close of a resolved incident later records closedBy...
+const outcomeFields = (status, uid, timestamp, { agencyId, agencyName }) => {
+  const prefix = status === 'RESOLVED' ? 'resolved' : 'closed';
+  return { [`${prefix}By`]: uid, [`${prefix}At`]: timestamp, [`${prefix}ByAgencyId`]: agencyId, [`${prefix}ByAgencyName`]: agencyName };
+};
+// Agency administrators acknowledge, dispatch, resolve and cancel. A responder (an active RESPONDER
+// account, checked by the caller and passed as `responder`) may only resolve an incident their team
+// is actively assigned to. A resolved incident waits for the Command Center, which closes it from
+// the web console; agencies and responders never close.
+function applyAgencyCommand(state, uid, input, ids, timestamp, responder = null) {
+  const user = responder || requireAgencyDispatch(state, uid);
+  if (input.action === 'close' && input.status === 'CLOSED') fail('Only the Command Center can close incidents.', 403);
+  if (responder && (input.action !== 'close' || input.status !== 'RESOLVED')) fail('Responders can only resolve incidents.', 403);
   const incidentId = key(input.incidentId, 'incident ID');
   // Any agency may dispatch its own teams to an incident once it has acknowledged it; recommendations only guide.
   const incident = state.incidents?.[incidentId];
   if (!incident) fail('Incident no longer exists.');
-  if (['RESOLVED', 'CANCELLED', 'CLOSED'].includes(incident.status)) fail('Incident is already closed.');
+  if (['CANCELLED', 'CLOSED'].includes(incident.status)) fail('Incident is already closed.');
+  if (incident.status === 'RESOLVED') fail('Incident is already resolved. The Command Center closes it.');
   const activeAssignment = item => item.status && !['COMPLETED', 'CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'].includes(item.status);
   const simulation = incident.isSimulation === true;
   const agencyName = state.server['City of Tabuk'].agency[user.agencyId].profile.name || user.agencyId;
@@ -171,10 +184,14 @@ function applyAgencyCommand(state, uid, input, ids, timestamp) {
       if (!incident.agencyAcknowledgements?.[user.agencyId] && incident.acknowledgedByAgencyId !== user.agencyId) fail('Your agency must acknowledge this incident before dispatching a team.', 403);
       const teamId = key(input.teamId, 'team ID'); const team = state.teams?.[teamId];
       if (!team || team.agencyId !== user.agencyId) fail('You may dispatch teams only from your agency.', 403);
-      if (team.active !== true) fail('Team is inactive.');
-      if (Boolean(team.isSimulation) !== simulation) fail('Simulation and live operations must use separate teams.');
+      // Read the team the way the dispatch screen shows it: the agency's own team record wins
+      // over the root copy, whose status can be left at DISPATCHED after an assignment ends.
+      const current = { ...team, ...state.server['City of Tabuk'].agency[user.agencyId].teams?.[teamId] };
+      if (current.active !== true) fail('Team is inactive.');
+      if (Boolean(current.isSimulation) !== simulation) fail('Simulation and live operations must use separate teams.');
       // Readiness alone decides dispatch; responder GPS location is not required.
-      if (team.status !== 'AVAILABLE' || Object.values(state.dispatch_assignments || {}).some(item => item.teamId === teamId && activeAssignment(item))) fail('Team is unavailable or already assigned.');
+      if (current.status !== 'AVAILABLE') fail('Team is not marked available.');
+      if (Object.values(state.dispatch_assignments || {}).some(item => item.teamId === teamId && activeAssignment(item))) fail('Team already has an active assignment.');
       state.dispatch_assignments ||= {};
       state.dispatch_assignments[ids.assignmentId] = { incidentId, teamId, agencyId: user.agencyId, agencyName, status: 'PENDING_ACKNOWLEDGMENT', assignedBy: uid, assignedAt: timestamp, isSimulation: simulation };
       for (const [collection, parent, child] of [['incident_assignments', incidentId, ids.assignmentId], ['team_assignments', teamId, ids.assignmentId], ['agency_incidents', user.agencyId, incidentId]]) {
@@ -185,7 +202,10 @@ function applyAgencyCommand(state, uid, input, ids, timestamp) {
       team.status = 'DISPATCHED';
       if (['RECEIVED', 'VERIFIED'].includes(incident.status)) incident.status = 'DISPATCHED';
     } else if (input.action === 'close') {
-      if (input.status === 'RESOLVED') {
+      if (responder) {
+        const assigned = Object.values(state.dispatch_assignments || {}).some(item => item.incidentId === incidentId && user.teamId && item.teamId === user.teamId && activeAssignment(item));
+        if (!assigned) fail('Your team must be assigned to this incident before you can resolve it.', 403);
+      } else if (input.status === 'RESOLVED') {
         const dispatchedOwnTeam = Object.values(state.dispatch_assignments || {}).some(item => item.incidentId === incidentId && item.agencyId === user.agencyId && Boolean(item.isSimulation) === simulation);
         if (!dispatchedOwnTeam) fail('Your agency must dispatch one of its own teams to this incident before resolving it.', 403);
       } else if (incident.leadAgencyId !== user.agencyId) fail('Only the lead agency can cancel this incident.', 403);
@@ -199,14 +219,13 @@ function applyAgencyCommand(state, uid, input, ids, timestamp) {
       }
       for (const job of Object.values(state.notification_jobs || {})) if (job.incidentId === incidentId && job.status === 'PENDING') { job.status = 'CANCELLED'; job.cancelledAt = timestamp; }
       incident.status = input.status;
-      incident.closedBy = uid; incident.closedAt = timestamp;
-      incident.closedByAgencyId = user.agencyId; incident.closedByAgencyName = agencyName;
+      Object.assign(incident, outcomeFields(input.status, uid, timestamp, attribution));
     } else fail('Unsupported agency command.');
   }
   incident.version = (incident.version || 0) + 1; incident.updatedAt = timestamp;
   if (input.action === 'close') {
     const commandCenter = state.server['City of Tabuk'].command_center;
-    const closure = { status: incident.status, closedBy: uid, closedAt: timestamp, closedByAgencyId: user.agencyId, closedByAgencyName: agencyName, version: incident.version, updatedAt: timestamp };
+    const closure = { status: incident.status, ...outcomeFields(input.status, uid, timestamp, attribution), version: incident.version, updatedAt: timestamp };
     if (commandCenter?.incidents?.[incidentId]) Object.assign(commandCenter.incidents[incidentId], closure);
     for (const [feedId, entry] of Object.entries(commandCenter?.incident_feed || {})) {
       if (entry && typeof entry === 'object' && (entry.incidentId || feedId) === incidentId) Object.assign(entry, closure);
