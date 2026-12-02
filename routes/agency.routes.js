@@ -37,6 +37,12 @@ export function createAgencyRouter(service) {
   router.post('/:code/responders/:uid/delete', controller.deleteResponder);
   router.post('/:code/station-assignment', controller.assignStation);
   router.post('/:code/stations/:stationId/deactivate', controller.deactivateStation);
+  router.post('/:code/vehicles', controller.saveVehicle);
+  router.post('/:code/vehicles/:vehicleId/remove', controller.removeVehicle);
+  router.post('/:code/teams/setup', controller.saveTeamSetup);
+  router.post('/:code/teams/:teamId/remove', controller.removeTeam);
+  router.post('/:code/teams/:teamId/vehicle', controller.assignTeamVehicle);
+  router.post('/:code/teams/:teamId/leader', controller.setTeamLeader);
   router.post('/:code/invitations', invitations.invite);
   router.use('/invitations', createInvitationRouter(service));
   router.post('/:code/status', controller.status);

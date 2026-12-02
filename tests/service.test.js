@@ -419,6 +419,9 @@ test('agency admins remove a station by hiding it and unassigning its teams and 
   assert.equal(s.city().agency.BFP.teams.northTeam.stationId, 'northStation');
   assert.ok(Object.values(s.city().command_center.audit_logs).some(item => item.action === 'STATION_DEACTIVATED' && item.resourceId === 'fireStation'));
   assert.equal((await s.service.list('fireAdmin')).agencies[0].stations.fireStation, undefined);
+  const dashboardStations = (await s.service.dashboard('fireAdmin')).agency.stations;
+  assert.equal(dashboardStations.fireStation, undefined);
+  assert.equal(dashboardStations.northStation.name, 'North station');
   await assert.rejects(s.service.assignStation('fireAdmin', 'BFP', { uid: 'responder', stationId: 'fireStation' }), /does not belong/);
   await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'fireTeam', name: 'Fire team', stationId: 'fireStation' }), /Invalid agency station/);
   await assert.rejects(s.service.deactivateStation('fireAdmin', 'BFP', 'northStation', { confirmation: 'North station' }), /at least one station/);
@@ -777,6 +780,11 @@ test('a responder on the assigned team resolves the incident; only the Command C
   s.data.incidents = { fire: { leadAgencyId: 'BFP', status: 'DISPATCHED', version: 3 } };
   s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'ON_SCENE' } };
   s.data.dispatch_assignments = { a1: { incidentId: 'fire', agencyId: 'BFP', teamId: 'fireTeam', status: 'ON_SCENE', assignedAt: 100 } };
+  s.city().responder_locations = {
+    assigned: { mode: 'ASSIGNMENT', assignmentId: 'a1', teamId: 'fireTeam' },
+    voluntary: { mode: 'VOLUNTARY', teamId: 'fireTeam' },
+    unrelated: { mode: 'ASSIGNMENT', assignmentId: 'elsewhere', teamId: 'otherTeam' },
+  };
   await assert.rejects(s.service.resolveAssignment('otherResponder', 'a1'), /assigned team/);
   await assert.rejects(s.service.resolveAssignment('fireAdmin', 'a1'), /assigned team/);
   // Responders cannot use the agency administrator command route.
@@ -786,6 +794,9 @@ test('a responder on the assigned team resolves the incident; only the Command C
   assert.equal(incident.status, 'RESOLVED'); assert.equal(incident.resolvedBy, 'responder'); assert.equal(incident.resolvedByAgencyId, 'BFP');
   assert.equal(incident.closedAt, undefined);
   assert.equal(s.data.dispatch_assignments.a1.status, 'COMPLETED');
+  assert.equal(s.city().responder_locations.assigned, undefined);
+  assert.equal(s.city().responder_locations.voluntary.mode, 'VOLUNTARY');
+  assert.equal(s.city().responder_locations.unrelated.assignmentId, 'elsewhere');
   assert.equal(s.data.teams.fireTeam.status, 'AVAILABLE');
   assert.ok(Object.values(s.data.incident_events.fire).some(event => event.type === 'INCIDENT_RESOLVED' && event.actorId === 'responder'));
   await assert.rejects(s.service.resolveAssignment('responder', 'a1'), /already resolved/);
@@ -1076,6 +1087,18 @@ test('wrapped Firebase password-policy errors return actionable validation error
   });
   assert.equal(s.accounts.size, 0);
   assert.equal(s.city().agency.BFP.members, undefined);
+});
+
+test('agency admins get only their own agency responders live locations', async () => {
+  const s = await responderSetup();
+  s.city().responder_locations = {
+    fireResponder: { agencyId: 'BFP', teamId: 'fireTeam', latitude: 17.41, longitude: 121.44, updatedAt: 1000 },
+    policeResponder: { agencyId: 'PNP', teamId: 'policeTeam', latitude: 17.42, longitude: 121.45, updatedAt: 1000 },
+  };
+  const { data } = await s.service.agencyDispatchData('fireAdmin', 'server/City of Tabuk/responder_locations');
+  assert.deepEqual(Object.keys(data), ['fireResponder']);
+  delete s.city().responder_locations;
+  assert.deepEqual((await s.service.agencyDispatchData('fireAdmin', 'server/City of Tabuk/responder_locations')).data, {});
 });
 
 test('agency admins dispatch through the backend with agency boundaries and atomic history', async () => {
@@ -1520,4 +1543,207 @@ test('the monthly summary counts road crashes by month, type, casualties, severi
   assert.equal((await s.service.responseSummary('fireAdmin', { month: '2026-08' })).totalIncidents, 2);
   await assert.rejects(s.service.responseSummary('responder', { month: '2026-08' }), /staff account required|Administrator access/);
   await assert.rejects(s.service.responseSummary('command', { month: '2026-13' }), /Choose a month/);
+});
+
+// Station resources: vehicles, one vehicle per team, team leader and responder roles (docs/STATION_RESOURCES.md).
+async function stationResourcesSetup() {
+  const s = await responderSetup();
+  const bfp = s.city().agency.BFP;
+  bfp.stations.northStation = { name: 'North station' };
+  bfp.teams = { engine1: { name: 'Engine 1', stationId: 'fireStation', active: true, status: 'AVAILABLE' }, engine2: { name: 'Engine 2', stationId: 'fireStation' } };
+  const responder = (teamId, position) => ({ role: 'RESPONDER', active: true, agencyId: 'BFP', teamId, stationId: 'fireStation', position });
+  s.city().users = { ...s.city().users, ben: responder('engine1', 'FIREFIGHTER'), marvin: responder('engine1', 'DRIVER'), mark: responder(null, 'DRIVER') };
+  bfp.members = { ben: responder('engine1', 'FIREFIGHTER'), marvin: responder('engine1', 'DRIVER'), mark: responder(null, 'DRIVER') };
+  return s;
+}
+const vehicle = (fields = {}) => ({ unitCode: 'E-1', type: 'FIRE_TRUCK', plateNumber: 'SJK 4821', crew: '6', equipment: '3,000 L', status: 'READY', stationId: 'fireStation', ...fields });
+
+test('station vehicles: saved with their details, unique unit codes, own agency and active station only', async () => {
+  const s = await stationResourcesSetup();
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle());
+  const saved = () => s.city().agency.BFP.vehicles[e1];
+  assert.deepEqual({ ...saved(), createdAt: undefined, updatedAt: undefined }, { unitCode: 'E-1', type: 'FIRE_TRUCK', plateNumber: 'SJK 4821', crew: 6, equipment: '3,000 L',
+    status: 'READY', backOn: null, stationId: 'fireStation', teamId: null, active: true, createdAt: undefined, updatedAt: undefined });
+  assert.ok(Object.values(s.city().command_center.audit_logs).some(item => item.action === 'VEHICLE_SAVED' && item.resourceId === e1));
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'e-1' })), /already uses call sign/);
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-9', type: 'SPACESHIP' })), /vehicle type/);
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-9', crew: '2.5' })), /whole number/);
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-9', stationId: 'ghost' })), /Station does not belong/);
+  await assert.rejects(s.service.saveVehicle('policeAdmin', 'BFP', vehicle({ unitCode: 'E-9' })), /denied/);
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, status: 'UNDER_MAINTENANCE', backOn: '2026-12-04' }));
+  assert.equal(saved().status, 'UNDER_MAINTENANCE'); assert.equal(saved().backOn, '2026-12-04');
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, status: 'UNDER_MAINTENANCE', backOn: '2026-02-30' })), /return date/);
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, status: 'READY', backOn: '2026-12-04' }));
+  assert.equal(saved().backOn, null);
+  // Vehicles come with the agency on the dashboard.
+  assert.equal((await s.service.dashboard('fireAdmin')).agency.vehicles[e1].unitCode, 'E-1');
+});
+
+test('one vehicle per team: from the team station, not shared, kept while responding, moved with the team', async () => {
+  const s = await stationResourcesSetup();
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle());
+  const { id: e2 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-2' }));
+  const { id: north } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'N-1', stationId: 'northStation' }));
+  const bfp = () => s.city().agency.BFP;
+  await s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e1 });
+  assert.equal(bfp().teams.engine1.vehicleId, e1); assert.equal(bfp().vehicles[e1].teamId, 'engine1');
+  assert.equal(s.data.teams.engine1.vehicleId, e1); assert.equal(s.data.teams.engine1.agencyId, 'BFP');
+  await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine2', { vehicleId: e1 }), /used by Engine 1/);
+  await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine2', { vehicleId: north }), /same station/);
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, stationId: 'northStation' })), /Remove it from the team/);
+  // Switching vehicles frees the old one.
+  await s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e2 });
+  assert.equal(bfp().vehicles[e1].teamId, null); assert.equal(bfp().vehicles[e2].teamId, 'engine1');
+  s.data.dispatch_assignments = { busy: { incidentId: 'one', teamId: 'engine1', status: 'EN_ROUTE' } };
+  await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e1 }), /active assignment/);
+  await assert.rejects(s.service.removeVehicle('fireAdmin', 'BFP', e2), /active assignment/);
+  s.data.dispatch_assignments.busy.status = 'COMPLETED';
+  // Moving the team to another station takes its vehicle along.
+  await s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', name: 'Engine 1', stationId: 'northStation' });
+  assert.equal(bfp().vehicles[e2].stationId, 'northStation'); assert.equal(bfp().teams.engine1.vehicleId, e2);
+  // A station with vehicles can't be removed until they are moved or removed.
+  await assert.rejects(s.service.deactivateStation('fireAdmin', 'BFP', 'northStation', { confirmation: 'North station' }), /vehicles/);
+  await s.service.removeVehicle('fireAdmin', 'BFP', e2);
+  assert.equal(bfp().vehicles[e2].active, false); assert.equal(bfp().teams.engine1.vehicleId, null); assert.equal(s.data.teams.engine1.vehicleId, null);
+  await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e2 }), /does not belong/);
+  await assert.rejects(s.service.removeVehicle('fireAdmin', 'BFP', e2), /does not belong/);
+  // A removed vehicle's unit code is free again.
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-2' }));
+});
+
+test('team saves reach the Command Center copy of the team, including new teams', async () => {
+  const s = await stationResourcesSetup();
+  s.data.teams = { engine1: { agencyId: 'BFP', name: 'Old name', status: 'DISPATCHED', active: true } };
+  await s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', name: 'Engine One', stationId: 'fireStation' });
+  assert.equal(s.data.teams.engine1.name, 'Engine One'); assert.equal(s.data.teams.engine1.status, 'DISPATCHED'); assert.equal(s.data.teams.engine1.active, true);
+  await s.service.saveResource('fireAdmin', 'BFP', 'teams', { name: 'Medic 1', stationId: 'fireStation' });
+  const [newId] = Object.entries(s.city().agency.BFP.teams).find(([, team]) => team.name === 'Medic 1');
+  assert.deepEqual({ ...s.data.teams[newId], updatedAt: undefined }, { agencyId: 'BFP', name: 'Medic 1', stationId: 'fireStation', vehicleId: null, updatedAt: undefined });
+  s.data.teams.foreign = { agencyId: 'PNP', name: 'Police team' };
+  s.city().agency.BFP.teams.foreign = { name: 'Clash' };
+  await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'foreign', name: 'Taken' }), /does not belong/);
+  assert.equal(s.data.teams.foreign.name, 'Police team');
+});
+
+test('team leader is a responder on the team; leaving or deletion clears it; one driver per team', async () => {
+  const s = await stationResourcesSetup();
+  const bfp = () => s.city().agency.BFP;
+  await s.service.setTeamLeader('fireAdmin', 'BFP', 'engine1', { leaderUid: 'ben' });
+  assert.equal(bfp().teams.engine1.leaderUid, 'ben');
+  await assert.rejects(s.service.setTeamLeader('fireAdmin', 'BFP', 'engine1', { leaderUid: 'mark' }), /on this team/);
+  await assert.rejects(s.service.setTeamLeader('policeAdmin', 'BFP', 'engine1', { leaderUid: 'ben' }), /denied/);
+  // A second driver can't join a team that has one.
+  await assert.rejects(s.service.assignResponderTeam('fireAdmin', 'BFP', 'mark', { teamId: 'engine1' }), /already has a driver/);
+  await assert.rejects(s.service.updateResponderProfile('fireAdmin', 'BFP', 'ben', { phoneNumber: '09171234567', position: 'DRIVER' }), /already has a driver/);
+  await assert.rejects(s.service.updateResponderProfile('fireAdmin', 'BFP', 'ben', { phoneNumber: '09171234567', position: 'PILOT' }), /responder role/);
+  await s.service.updateResponderProfile('fireAdmin', 'BFP', 'ben', { phoneNumber: '09171234567', position: 'EMT' });
+  assert.equal(s.city().users.ben.position, 'EMT'); assert.equal(bfp().members.ben.position, 'EMT');
+  // A profile save without a role keeps the saved one.
+  await s.service.updateResponderProfile('fireAdmin', 'BFP', 'ben', { phoneNumber: '09171234567' });
+  assert.equal(s.city().users.ben.position, 'EMT');
+  await s.service.assignResponderTeam('fireAdmin', 'BFP', 'mark', { teamId: 'engine2' });
+  await s.service.assignResponderTeam('fireAdmin', 'BFP', 'ben', { teamId: 'engine2' });
+  assert.equal(bfp().teams.engine1.leaderUid, null);
+  await s.service.setTeamLeader('fireAdmin', 'BFP', 'engine2', { leaderUid: 'mark' });
+  s.city().users.mark.email = 'mark@example.com';
+  await s.service.deleteResponder('fireAdmin', 'BFP', 'mark', { confirmation: 'mark@example.comdelete' });
+  assert.equal(bfp().teams.engine2.leaderUid, null);
+  await assert.rejects(s.service.createResponder('fireAdmin', 'BFP', { ...s.input, teamId: 'engine1', position: 'DRIVER' }), /already has a driver/);
+  const created = await s.service.createResponder('fireAdmin', 'BFP', { ...s.input, teamId: 'engine2', position: 'RESCUER' });
+  assert.equal(s.city().users[created.uid].position, 'RESCUER');
+  assert.equal((await s.service.dashboard('fireAdmin')).agency.members[created.uid].position, 'RESCUER');
+});
+
+test('agency dashboard lists its teams live assignments with the incident they respond to', async () => {
+  const s = await stationResourcesSetup();
+  s.data.incidents = { grass: { title: 'Grass fire', type: 'FIRE', location: { barangay: 'Agbannawag' } } };
+  s.data.dispatch_assignments = {
+    live: { incidentId: 'grass', teamId: 'engine1', agencyId: 'BFP', status: 'EN_ROUTE', assignedAt: 500 },
+    done: { incidentId: 'grass', teamId: 'engine2', agencyId: 'BFP', status: 'COMPLETED' },
+    drill: { incidentId: 'grass', teamId: 'engine2', agencyId: 'BFP', status: 'EN_ROUTE', isSimulation: true },
+    police: { incidentId: 'grass', teamId: 'other', agencyId: 'PNP', status: 'EN_ROUTE' },
+  };
+  assert.deepEqual((await s.service.dashboard('fireAdmin')).assignments, { live: { teamId: 'engine1', incidentId: 'grass', status: 'EN_ROUTE', assignedAt: 500,
+    incidentTitle: 'Grass fire', incidentType: 'FIRE', incidentPlace: 'Agbannawag' } });
+});
+
+test('resource form: a vehicle can be given to a team at its station, replacing that team\'s vehicle', async () => {
+  const s = await stationResourcesSetup();
+  const bfp = () => s.city().agency.BFP;
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ teamId: 'engine1' }));
+  assert.equal(bfp().teams.engine1.vehicleId, e1); assert.equal(bfp().vehicles[e1].teamId, 'engine1'); assert.equal(s.data.teams.engine1.vehicleId, e1);
+  const { id: e2 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-2', teamId: 'engine1' }));
+  assert.equal(bfp().teams.engine1.vehicleId, e2); assert.equal(bfp().vehicles[e1].teamId, null);
+  // Editing a vehicle to another team moves it; '' takes it off; a team elsewhere is refused.
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e2, unitCode: 'E-2', teamId: 'engine2' }));
+  assert.equal(bfp().teams.engine1.vehicleId, null); assert.equal(bfp().teams.engine2.vehicleId, e2);
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e2, unitCode: 'E-2', teamId: '' }));
+  assert.equal(bfp().teams.engine2.vehicleId, null); assert.equal(bfp().vehicles[e2].teamId, null);
+  bfp().teams.north = { name: 'North 1', stationId: 'northStation' };
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-3', teamId: 'north' })), /same station/);
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ unitCode: 'E-3', status: 'OUT_OF_SERVICE' })), /vehicle status/);
+  // A save without teamId keeps the team.
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, teamId: 'engine2' }));
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, plateNumber: 'NEW 1' }));
+  assert.equal(bfp().vehicles[e1].teamId, 'engine2');
+});
+
+test('team editor saves name, type, vehicle, members and roles together, and creates teams', async () => {
+  const s = await stationResourcesSetup();
+  const bfp = () => s.city().agency.BFP;
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle());
+  const liza = { role: 'RESPONDER', active: true, agencyId: 'BFP', teamId: null, stationId: 'fireStation', position: 'FIREFIGHTER', displayName: 'Liza' };
+  s.city().users.liza = { ...liza }; bfp().members.liza = { ...liza };
+  await s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'Engine One', teamType: 'FIRE_SUPPRESSION', vehicleId: e1,
+    members: [{ uid: 'ben', role: 'LEADER' }, { uid: 'liza', role: 'EMT' }] });
+  const team = bfp().teams.engine1;
+  assert.equal(team.name, 'Engine One'); assert.equal(team.teamType, 'FIRE_SUPPRESSION'); assert.equal(team.leaderUid, 'ben'); assert.equal(team.vehicleId, e1);
+  assert.equal(s.data.teams.engine1.name, 'Engine One'); assert.equal(s.data.teams.engine1.vehicleId, e1);
+  assert.equal(s.city().users.liza.teamId, 'engine1'); assert.equal(bfp().members.liza.position, 'EMT'); assert.equal(s.city().users.liza.position, 'EMT');
+  assert.equal(s.city().users.ben.position, 'FIREFIGHTER');
+  assert.equal(s.city().users.marvin.teamId, null); assert.equal(bfp().members.marvin.teamId, null);
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'E', members: [{ uid: 'ben', role: 'LEADER' }, { uid: 'liza', role: 'LEADER' }] }), /one team leader/);
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'E', members: [{ uid: 'ben', role: 'DRIVER' }, { uid: 'liza', role: 'DRIVER' }] }), /one driver/);
+  assert.equal(s.city().users.ben.position, 'FIREFIGHTER');
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'E', teamType: 'SPACE', members: [] }), /team type/);
+  await assert.rejects(s.service.saveTeamSetup('policeAdmin', 'BFP', { id: 'engine1', name: 'E', members: [] }), /denied/);
+  // While responding, members and vehicle are locked; the name can still change.
+  s.data.dispatch_assignments = { busy: { incidentId: 'one', teamId: 'engine1', status: 'EN_ROUTE' } };
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'E', vehicleId: e1, members: [{ uid: 'ben', role: 'LEADER' }] }), /active assignment/);
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'E', vehicleId: null, members: [{ uid: 'ben', role: 'LEADER' }, { uid: 'liza', role: 'EMT' }] }), /active assignment/);
+  await s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'Engine 1', teamType: 'FIRE_SUPPRESSION', vehicleId: e1, members: [{ uid: 'ben', role: 'LEADER' }, { uid: 'liza', role: 'EMT' }] });
+  assert.equal(bfp().teams.engine1.name, 'Engine 1');
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine2', name: 'Engine 2', members: [{ uid: 'liza', role: 'EMT' }] }), /active assignment/);
+  s.data.dispatch_assignments.busy.status = 'COMPLETED';
+  // New team at a station, with a responder moved from another team.
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { name: 'Medic 1', members: [] }), /station for the new team/);
+  const created = await s.service.saveTeamSetup('fireAdmin', 'BFP', { stationId: 'fireStation', name: 'Medic 1', teamType: 'MEDICAL_RESPONSE', members: [{ uid: 'ben', role: 'LEADER' }] });
+  assert.equal(bfp().teams[created.id].stationId, 'fireStation'); assert.equal(bfp().teams[created.id].active, false);
+  assert.equal(bfp().teams[created.id].leaderUid, 'ben'); assert.equal(bfp().teams.engine1.leaderUid, null);
+  assert.equal(s.city().users.ben.teamId, created.id); assert.equal(s.data.teams[created.id].agencyId, 'BFP');
+});
+
+test('removing a team frees its members and vehicle, hides it, and keeps it for history', async () => {
+  const s = await stationResourcesSetup();
+  const bfp = () => s.city().agency.BFP;
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ teamId: 'engine1' }));
+  await s.service.setTeamLeader('fireAdmin', 'BFP', 'engine1', { leaderUid: 'ben' });
+  s.data.dispatch_assignments = { busy: { incidentId: 'one', teamId: 'engine1', status: 'EN_ROUTE' } };
+  await assert.rejects(s.service.removeTeam('fireAdmin', 'BFP', 'engine1'), /active assignment/);
+  s.data.dispatch_assignments.busy.status = 'COMPLETED';
+  await assert.rejects(s.service.removeTeam('policeAdmin', 'BFP', 'engine1'), /denied/);
+  await s.service.removeTeam('fireAdmin', 'BFP', 'engine1');
+  const team = bfp().teams.engine1;
+  assert.equal(team.name, 'Engine 1'); assert.ok(team.removedAt); assert.equal(team.active, false); assert.equal(team.vehicleId, null); assert.equal(team.leaderUid, null);
+  assert.equal(bfp().vehicles[e1].teamId, null);
+  assert.equal(s.data.teams.engine1.active, false); assert.ok(s.data.teams.engine1.removedAt);
+  for (const uid of ['ben', 'marvin']) { assert.equal(s.city().users[uid].teamId, null); assert.equal(bfp().members[uid].teamId, null); }
+  assert.ok(Object.values(s.city().command_center.audit_logs).some(item => item.action === 'TEAM_REMOVED' && item.resourceId === 'engine1'));
+  assert.equal((await s.service.dashboard('fireAdmin')).agency.teams.engine1, undefined);
+  assert.equal((await s.service.list('fireAdmin')).agencies[0].teams.engine1, undefined);
+  await assert.rejects(s.service.removeTeam('fireAdmin', 'BFP', 'engine1'), /does not belong/);
+  await assert.rejects(s.service.assignResponderTeam('fireAdmin', 'BFP', 'mark', { teamId: 'engine1' }), /does not belong/);
+  await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', active: true }), /does not belong/);
+  await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', name: 'Back' }), /does not belong/);
+  await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'Back', members: [] }), /does not belong/);
 });

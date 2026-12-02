@@ -1,6 +1,6 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, agencyTypes } from './rules/agency.rules.js';
-import { requireAgencyDispatch, applyAgencyCommand, retiredRoleTargets, stationMapRecords } from './rules/agency.rules.js';
+import { requireAgencyDispatch, applyAgencyCommand, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
 
 // The emergencies an agency responds to. At least one is required, so incidents can be routed to it.
@@ -12,20 +12,69 @@ const emergencyTypes = input => {
   return list;
 };
 
-const CLOSED_ASSIGNMENT_STATUSES = ['COMPLETED', 'CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'];
 const hasActiveAssignment = (state, teamId) => Object.values(state.dispatch_assignments || {})
   .some(item => item.incidentId && item.teamId === teamId && item.status && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status));
 // Removed stations stay in the data for past reports but cannot be assigned again.
 const activeStation = (agency, stationId) => Boolean(agency?.stations?.[stationId]) && agency.stations[stationId].active !== false;
 const activeStations = stations => Object.fromEntries(Object.entries(stations || {}).filter(([, station]) => station?.active !== false));
+// One Driver per team: their live position draws the team's vehicle on the map.
+const teamHasOtherDriver = (agency, users, teamId, exceptUid) => Object.entries(agency?.members || {}).some(([memberUid, member]) =>
+  memberUid !== exceptUid && (member?.teamId || users?.[memberUid]?.teamId) === teamId && (member?.position || users?.[memberUid]?.position) === 'DRIVER');
+// Command Center screens and dispatch read the root team copy, so team details are copied there too.
+const mirrorTeam = (state, agencyId, teamId) => {
+  const team = state.server['City of Tabuk'].agency[agencyId].teams[teamId];
+  const root = state.teams?.[teamId];
+  if (root?.agencyId && root.agencyId !== agencyId) return;
+  state.teams ||= {};
+  state.teams[teamId] = { ...root, agencyId, name: team.name ?? null, stationId: team.stationId ?? null, vehicleId: team.vehicleId ?? null, updatedAt: team.updatedAt ?? null };
+};
 // Every administrator can create and choose Command Center stations. An agency administrator's writes stay in their agency.
 const commandAccess = operator => {
   if (!['AGENCY_ADMIN', 'COMMAND_ADMIN', 'SYSTEM_ADMIN'].includes(operator?.role)) fail('Administrator permission required.', 403);
   return operator.role === 'AGENCY_ADMIN' ? operator.agencyId : null;
 };
 
+// Removed teams stay in the data for past reports but can't be changed, joined or dispatched.
+const liveTeam = (agency, teamId) => (agency?.teams?.[teamId] && !agency.teams[teamId].removedAt ? agency.teams[teamId] : null);
+// Gives a team a vehicle from its station (or none). The team's previous vehicle is freed. A vehicle used by another
+// team is taken from it, unless refuseTaken. Changing a busy team's vehicle is refused.
+function setTeamVehicle({ state, agency, agencyId, teamId, vehicleId, timestamp, refuseTaken = false }) {
+  const team = agency.teams[teamId];
+  if ((team.vehicleId || null) === vehicleId) return;
+  if (hasActiveAssignment(state, teamId)) fail(`${team.name || 'The team'} is on an active assignment. Finish it before changing its vehicle.`);
+  const vehicle = vehicleId ? agency.vehicles?.[vehicleId] : null;
+  if (vehicleId && (!vehicle || vehicle.active === false)) fail('Vehicle does not belong to this agency.', 403);
+  if (vehicle && (!team.stationId || vehicle.stationId !== team.stationId)) fail('Choose a vehicle and team at the same station.');
+  const holder = vehicle?.teamId && vehicle.teamId !== teamId ? agency.teams?.[vehicle.teamId] : null;
+  if (holder) {
+    if (refuseTaken) fail(`${vehicle.unitCode} is used by ${holder.name || 'another team'}. Remove it there first.`);
+    if (hasActiveAssignment(state, vehicle.teamId)) fail(`${holder.name || 'Its team'} is on an active assignment. Finish it before moving ${vehicle.unitCode}.`);
+    Object.assign(holder, { vehicleId: null, updatedAt: timestamp });
+    mirrorTeam(state, agencyId, vehicle.teamId);
+  }
+  const previous = team.vehicleId ? agency.vehicles?.[team.vehicleId] : null;
+  if (previous) Object.assign(previous, { teamId: null, updatedAt: timestamp });
+  if (vehicle) Object.assign(vehicle, { teamId, updatedAt: timestamp });
+  Object.assign(team, { vehicleId, updatedAt: timestamp });
+  mirrorTeam(state, agencyId, teamId);
+}
+
 function createAgencyManagement(context) {
   const { repo, auth, id, now, permit, actor, mutate, pending } = context;
+  // Team and vehicle changes run at root scope: they check active assignments and update the root team copy.
+  async function agencyTransact(uid, agencyId, action, resourceId, change) {
+    const auditId = id(); const timestamp = now();
+    await repo.transact('/', state => {
+      const city = state?.server?.['City of Tabuk'];
+      permit(city?.users?.[uid] ?? state?.users?.[uid], agencyId);
+      const agency = city?.agency?.[agencyId];
+      if (agency?.profile?.active !== true) fail('An active agency is required.');
+      const details = change({ state, city, agency, timestamp }) || {};
+      city.command_center ||= {}; city.command_center.audit_logs ||= {};
+      city.command_center.audit_logs[auditId] = { actorUid: uid, agencyId, action, resourceId, ...details, timestamp };
+      return state;
+    });
+  }
   return {
     async stationDirectory(uid) {
       const operator = await actor(uid);
@@ -268,6 +317,8 @@ function createAgencyManagement(context) {
         incidents, teams, agencies: { [user.agencyId]: { ...state.agencies?.[user.agencyId], ...agency.profile } },
         stations, 'server/City of Tabuk/stations': stations,
         responder_locations: filter(state.responder_locations, (_, id) => Boolean(teams[id])),
+        // Live GPS written by the responder app, one point per responder: only this agency's responders.
+        'server/City of Tabuk/responder_locations': filter(state.server['City of Tabuk'].responder_locations, point => own(point)),
         dispatch_assignments: assignments,
         users,
         notification_jobs: filter(state.notification_jobs, job => job.targetType === 'TEAM' && Boolean(teams[job.targetId]) && (!job.assignmentId || Boolean(assignments[job.assignmentId]))),
@@ -295,9 +346,10 @@ function createAgencyManagement(context) {
         if (!agency?.profile?.active) fail('An active agency is required.');
         if (details.stationId && !activeStation(agency, details.stationId)) fail('Station does not belong to this agency.');
         if (teamId) {
-          const team = agency.teams?.[teamId];
+          const team = liveTeam(agency, teamId);
           if (!team) fail('Team does not belong to this agency.');
           if (details.stationId && team.stationId && details.stationId !== team.stationId) fail('Responder team belongs to another station. Choose the team\'s station.');
+          if (details.position === 'DRIVER' && teamHasOtherDriver(agency, state.users, teamId)) fail('This team already has a driver.');
           details.stationId ||= team.stationId || null;
         }
         if (Object.values(state.users || {}).some(user => user.email?.toLowerCase() === details.email)) {
@@ -390,7 +442,7 @@ function createAgencyManagement(context) {
       }]));
       const agencies = await Promise.all(agencyIds.map(async agencyId => {
         const agency = await repo.read(`${CITY}/agency/${agencyId}`);
-        return { ...agency?.profile, id: agencyId, stations: activeStations(agency?.stations), teams: agency?.teams || {}, members: withProfiles(agency?.members) };
+        return { ...agency?.profile, id: agencyId, stations: activeStations(agency?.stations), teams: Object.fromEntries(Object.entries(agency?.teams || {}).filter(([, team]) => !team?.removedAt)), members: withProfiles(agency?.members) };
       }));
       // Invitations are private and served only after checking agency membership.
       const invitations = Object.entries(await repo.read(`${CITY}/agency_invitations`) || {})
@@ -427,6 +479,8 @@ function createAgencyManagement(context) {
         const agency = state.agency?.[agencyId];
         const user = state.users?.[targetUid];
         if (!agency || !user || user.agencyId !== agencyId || user.role !== 'RESPONDER') fail('Responder does not belong to this agency.', 403);
+        const teamId = agency.members?.[targetUid]?.teamId || user.teamId;
+        if (personal.position === 'DRIVER' && teamId && teamHasOtherDriver(agency, state.users, teamId, targetUid)) fail('This responder\'s team already has a driver.');
         Object.assign(user, personal, { updatedAt: now() });
         agency.members ||= {};
         agency.members[targetUid] = { ...agency.members[targetUid], ...personal };
@@ -441,11 +495,17 @@ function createAgencyManagement(context) {
         const user = state.users?.[targetUid];
         const member = agency?.members?.[targetUid];
         if (!agency || !user || !member || user.agencyId !== agencyId || user.role !== 'RESPONDER') fail('Responder does not belong to this agency.', 403);
-        const team = teamId ? agency.teams?.[teamId] : null;
+        const team = teamId ? liveTeam(agency, teamId) : null;
         if (teamId && !team) fail('Team does not belong to this agency.', 403);
         if (user.teamId && user.teamId !== teamId && hasActiveAssignment(state, user.teamId)) {
           fail('This responder\'s current team is on an active assignment. Finish it before moving them.');
         }
+        if (teamId && teamId !== user.teamId && (member.position || user.position) === 'DRIVER' && teamHasOtherDriver(agency, state.users, teamId, targetUid)) {
+          fail(`${team.name || 'This team'} already has a driver.`);
+        }
+        // A leader who leaves the team stops being its leader.
+        const previousTeam = user.teamId && user.teamId !== teamId ? agency.teams?.[user.teamId] : null;
+        if (previousTeam?.leaderUid === targetUid) previousTeam.leaderUid = null;
         const fields = teamId
           ? { teamId, ...(team.stationId ? { stationId: team.stationId } : {}) }
           : { teamId: null };
@@ -469,6 +529,7 @@ function createAgencyManagement(context) {
         const expected = `${String(user.email || '').toLowerCase()}delete`;
         if (!user.email || String(input?.confirmation ?? '').trim().toLowerCase() !== expected) fail('Type the account email followed by "delete" to confirm.');
         if (user.teamId && hasActiveAssignment(state, user.teamId)) fail('This responder\'s team is on an active assignment. Finish it before deleting the account.');
+        if (user.teamId && agency.teams?.[user.teamId]?.leaderUid === targetUid) agency.teams[user.teamId].leaderUid = null;
         delete agency.members[targetUid];
         if (agency.responders) delete agency.responders[targetUid];
         state.users[targetUid] = { displayName: user.displayName || '', role: user.role, agencyId, active: false, deletedAt: now(), deletedBy: uid };
@@ -512,7 +573,7 @@ function createAgencyManagement(context) {
           if (agency?.profile?.active !== true) fail('An active agency is required.');
           const legacy = state.teams?.[teamId];
           const canonical = agency.teams?.[teamId];
-          if ((!canonical && !legacy) || (legacy && legacy.agencyId !== agencyId)) fail('Team does not belong to this agency.', 403);
+          if ((!canonical && !legacy) || (legacy && legacy.agencyId !== agencyId) || canonical?.removedAt) fail('Team does not belong to this agency.', 403);
           const team = { ...legacy, ...canonical, agencyId };
           if (hasActiveAssignment(state, teamId)) fail('Finish the active assignment before changing team readiness.');
           if (input.active !== undefined) team.active = input.active;
@@ -540,6 +601,7 @@ function createAgencyManagement(context) {
           if (value.stationId && !activeStation(agency, value.stationId)) fail('Invalid agency station.');
           agency.teams ||= {};
           const existing = agency.teams[resourceId];
+          if (existing?.removedAt) fail('Team does not belong to this agency.', 403);
           const fromStationId = existing?.stationId || null;
           const moved = Boolean(existing) && fromStationId !== value.stationId;
           const responderUids = [];
@@ -558,8 +620,14 @@ function createAgencyManagement(context) {
             }
             if (state.teams?.[resourceId]?.agencyId === agencyId) state.teams[resourceId].stationId = value.stationId;
           }
+          if (state.teams?.[resourceId]?.agencyId && state.teams[resourceId].agencyId !== agencyId) fail('Team does not belong to this agency.', 403);
           // Preserve operational fields on existing teams.
           agency.teams[resourceId] = { ...existing, ...value, updatedAt: timestamp };
+          // The team's vehicle moves with it; a team left without a station gives its vehicle back.
+          const vehicle = moved && existing.vehicleId ? agency.vehicles?.[existing.vehicleId] : null;
+          if (vehicle && value.stationId) Object.assign(vehicle, { stationId: value.stationId, updatedAt: timestamp });
+          else if (vehicle) { Object.assign(vehicle, { teamId: null, updatedAt: timestamp }); agency.teams[resourceId].vehicleId = null; }
+          mirrorTeam(state, agencyId, resourceId);
           city.command_center ||= {}; city.command_center.audit_logs ||= {};
           city.command_center.audit_logs[auditId] = moved
             ? { actorUid: uid, agencyId, resourceId, action: 'TEAM_STATION_TRANSFERRED', fromStationId, toStationId: value.stationId, responderUids, timestamp }
@@ -615,6 +683,7 @@ function createAgencyManagement(context) {
         if (Object.keys(activeStations(agency.stations)).length < 2) fail('An agency must keep at least one station.');
         const teamIds = Object.keys(agency.teams || {}).filter(teamId => agency.teams[teamId]?.stationId === stationId);
         if (teamIds.some(teamId => hasActiveAssignment(state, teamId))) fail('A team at this station is on an active assignment. Finish it before removing the station.');
+        if (Object.values(agency.vehicles || {}).some(vehicle => vehicle?.active !== false && vehicle.stationId === stationId)) fail('Move or remove this station\'s vehicles before removing the station.');
         station.active = false; station.deactivatedAt = timestamp; station.deactivatedBy = uid;
         for (const teamId of teamIds) {
           agency.teams[teamId] = { ...agency.teams[teamId], stationId: null, updatedAt: timestamp };
@@ -631,6 +700,153 @@ function createAgencyManagement(context) {
         return state;
       });
       return { message: 'Station removed.' };
+    },
+    // A station's vehicles. A vehicle used by a team stays at the team's station.
+    // teamId (optional): a team at the same station to use it; its previous vehicle is freed. '' or null takes it off its team.
+    async saveVehicle(uid, agencyId, input) {
+      agencyId = code(agencyId);
+      const value = vehicleInput(input);
+      const vehicleId = input.id ? key(input.id, 'vehicle') : id();
+      const requestedTeam = input.teamId === undefined ? undefined : input.teamId ? key(input.teamId, 'team') : null;
+      await agencyTransact(uid, agencyId, 'VEHICLE_SAVED', vehicleId, ({ state, agency, timestamp }) => {
+        if (!activeStation(agency, value.stationId)) fail('Station does not belong to this agency.');
+        const existing = agency.vehicles?.[vehicleId];
+        if (input.id && (!existing || existing.active === false)) fail('Vehicle does not belong to this agency.', 403);
+        const sameCode = Object.entries(agency.vehicles || {}).some(([otherId, other]) => otherId !== vehicleId && other?.active !== false
+          && String(other.unitCode || '').toLowerCase() === value.unitCode.toLowerCase());
+        if (sameCode) fail(`Another vehicle already uses call sign ${value.unitCode}.`);
+        const currentTeam = existing?.teamId || null;
+        const targetTeam = requestedTeam === undefined ? currentTeam : requestedTeam;
+        if (targetTeam && targetTeam === currentTeam && existing.stationId !== value.stationId) {
+          fail(`This vehicle is used by ${agency.teams?.[currentTeam]?.name || 'a team'}. Remove it from the team before moving it to another station.`);
+        }
+        if (currentTeam && currentTeam !== targetTeam && agency.teams?.[currentTeam]) setTeamVehicle({ state, agency, agencyId, teamId: currentTeam, vehicleId: null, timestamp });
+        agency.vehicles ||= {};
+        agency.vehicles[vehicleId] = { ...existing, ...value, teamId: agency.vehicles[vehicleId]?.teamId ?? null, active: true, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp };
+        if (targetTeam && targetTeam !== currentTeam) {
+          if (!liveTeam(agency, targetTeam)) fail('Team does not belong to this agency.', 403);
+          setTeamVehicle({ state, agency, agencyId, teamId: targetTeam, vehicleId, timestamp });
+        }
+        return { teamId: targetTeam };
+      });
+      return { id: vehicleId, message: input.id ? 'Resource saved.' : 'Resource added.' };
+    },
+    // Removed vehicles stay in the data for past reports but are hidden and can't be assigned again.
+    async removeVehicle(uid, agencyId, vehicleId) {
+      agencyId = code(agencyId); vehicleId = key(vehicleId, 'vehicle');
+      await agencyTransact(uid, agencyId, 'VEHICLE_REMOVED', vehicleId, ({ state, agency, timestamp }) => {
+        const vehicle = agency.vehicles?.[vehicleId];
+        if (!vehicle || vehicle.active === false) fail('Vehicle does not belong to this agency.', 403);
+        const team = vehicle.teamId ? agency.teams?.[vehicle.teamId] : null;
+        if (team && hasActiveAssignment(state, vehicle.teamId)) fail('This vehicle\'s team is on an active assignment. Finish it before removing the vehicle.');
+        if (team?.vehicleId === vehicleId) {
+          Object.assign(team, { vehicleId: null, updatedAt: timestamp });
+          mirrorTeam(state, agencyId, vehicle.teamId);
+        }
+        Object.assign(vehicle, { active: false, teamId: null, removedAt: timestamp, removedBy: uid, updatedAt: timestamp });
+      });
+      return { message: 'Resource removed.' };
+    },
+    // Each team uses one vehicle from its own station.
+    async assignTeamVehicle(uid, agencyId, teamId, input) {
+      agencyId = code(agencyId); teamId = key(teamId, 'team');
+      const vehicleId = input?.vehicleId ? key(input.vehicleId, 'vehicle') : null;
+      await agencyTransact(uid, agencyId, 'TEAM_VEHICLE_ASSIGNED', teamId, ({ state, agency, timestamp }) => {
+        if (!liveTeam(agency, teamId)) fail('Team does not belong to this agency.', 403);
+        setTeamVehicle({ state, agency, agencyId, teamId, vehicleId, timestamp, refuseTaken: true });
+        return { vehicleId };
+      });
+      return { message: vehicleId ? 'Vehicle assigned.' : 'Vehicle removed from the team.' };
+    },
+    // One responder on the team leads it. Leaving the team clears it (see assignResponderTeam).
+    async setTeamLeader(uid, agencyId, teamId, input) {
+      agencyId = code(agencyId); teamId = key(teamId, 'team');
+      const leaderUid = input?.leaderUid ? key(input.leaderUid, 'responder') : null;
+      await agencyTransact(uid, agencyId, 'TEAM_LEADER_SAVED', teamId, ({ city, agency, timestamp }) => {
+        const team = liveTeam(agency, teamId);
+        if (!team) fail('Team does not belong to this agency.', 403);
+        const member = leaderUid ? agency.members?.[leaderUid] : null;
+        const user = leaderUid ? city.users?.[leaderUid] : null;
+        if (leaderUid && (!member || user?.agencyId !== agencyId || user.role !== 'RESPONDER' || (member.teamId || user.teamId) !== teamId)) fail('Choose a responder on this team.');
+        Object.assign(team, { leaderUid, updatedAt: timestamp });
+        return { leaderUid };
+      });
+      return { message: leaderUid ? 'Team leader saved.' : 'Team leader removed.' };
+    },
+    // The team editor: name, type, vehicle and members with their roles, saved together. Creates the team when no id
+    // is sent (stationId required). Members and vehicle can't change while the team is on an active assignment.
+    async saveTeamSetup(uid, agencyId, input) {
+      agencyId = code(agencyId);
+      const value = teamSetupInput(input);
+      const teamId = input.id ? key(input.id, 'team') : id();
+      const stationId = !input.id && input.stationId ? key(input.stationId, 'station') : null;
+      await agencyTransact(uid, agencyId, input.id ? 'TEAM_SAVED' : 'TEAM_CREATED', teamId, ({ state, city, agency, timestamp }) => {
+        agency.teams ||= {};
+        if (input.id && !liveTeam(agency, teamId)) fail('Team does not belong to this agency.', 403);
+        if (state.teams?.[teamId]?.agencyId && state.teams[teamId].agencyId !== agencyId) fail('Team does not belong to this agency.', 403);
+        if (!input.id) {
+          if (!stationId || !activeStation(agency, stationId)) fail('Choose a station for the new team.');
+          agency.teams[teamId] = { stationId, active: false, status: 'UNAVAILABLE', createdAt: timestamp };
+        }
+        const team = agency.teams[teamId];
+        const users = city.users || {};
+        const teamOf = memberUid => agency.members?.[memberUid]?.teamId || users[memberUid]?.teamId || null;
+        const positionOf = memberUid => agency.members?.[memberUid]?.position || users[memberUid]?.position || 'MEMBER';
+        const current = Object.keys(agency.members || {}).filter(memberUid => teamOf(memberUid) === teamId);
+        const wanted = value.members.map(item => item.uid);
+        const added = wanted.filter(memberUid => !current.includes(memberUid));
+        const removed = current.filter(memberUid => !wanted.includes(memberUid));
+        if ((added.length || removed.length) && hasActiveAssignment(state, teamId)) fail('Team is on an active assignment. Finish it before changing its members.');
+        for (const memberUid of added) {
+          const member = agency.members?.[memberUid]; const user = users[memberUid];
+          if (!member || user?.agencyId !== agencyId || user.role !== 'RESPONDER') fail('Choose responders from your agency.', 403);
+          if (user.active === false || member.active === false) fail(`${user.displayName || 'This responder'} is inactive.`);
+          const from = teamOf(memberUid);
+          if (from && hasActiveAssignment(state, from)) fail(`${user.displayName || 'A responder'}'s team is on an active assignment. Finish it before moving them.`);
+          if (from && agency.teams?.[from]?.leaderUid === memberUid) agency.teams[from].leaderUid = null;
+          const fields = { teamId, ...(team.stationId ? { stationId: team.stationId } : {}) };
+          Object.assign(user, fields, { updatedAt: timestamp }); Object.assign(member, fields);
+        }
+        for (const memberUid of removed) {
+          if (users[memberUid]) Object.assign(users[memberUid], { teamId: null, updatedAt: timestamp });
+          agency.members[memberUid].teamId = null;
+        }
+        const leaders = value.members.filter(item => item.role === 'LEADER');
+        if (leaders.length > 1) fail('A team can have one team leader.');
+        for (const { uid: memberUid, role } of value.members) {
+          if (role === 'LEADER' || positionOf(memberUid) === role) continue;
+          if (users[memberUid]) Object.assign(users[memberUid], { position: role, updatedAt: timestamp });
+          agency.members[memberUid].position = role;
+        }
+        if (wanted.filter(memberUid => positionOf(memberUid) === 'DRIVER').length > 1) fail('A team can have one driver.');
+        Object.assign(team, { name: value.name, teamType: value.teamType || null, leaderUid: leaders[0]?.uid || null, updatedAt: timestamp });
+        setTeamVehicle({ state, agency, agencyId, teamId, vehicleId: value.vehicleId, timestamp, refuseTaken: true });
+        mirrorTeam(state, agencyId, teamId);
+        return { added, removed };
+      });
+      return { id: teamId, message: input.id ? 'Team saved.' : 'Team added.' };
+    },
+    // A removed team is hidden and can't be dispatched; past reports keep its name. Its members are left without a
+    // team and its vehicle is freed. Not allowed while the team is on an active assignment.
+    async removeTeam(uid, agencyId, teamId) {
+      agencyId = code(agencyId); teamId = key(teamId, 'team');
+      await agencyTransact(uid, agencyId, 'TEAM_REMOVED', teamId, ({ state, city, agency, timestamp }) => {
+        const team = liveTeam(agency, teamId);
+        if (!team) fail('Team does not belong to this agency.', 403);
+        if (hasActiveAssignment(state, teamId)) fail('Team is on an active assignment. Finish it before removing the team.');
+        const users = city.users || {};
+        const memberUids = Object.keys(agency.members || {}).filter(memberUid => (agency.members[memberUid]?.teamId || users[memberUid]?.teamId) === teamId);
+        for (const memberUid of memberUids) {
+          if (users[memberUid]) Object.assign(users[memberUid], { teamId: null, updatedAt: timestamp });
+          agency.members[memberUid].teamId = null;
+        }
+        setTeamVehicle({ state, agency, agencyId, teamId, vehicleId: null, timestamp });
+        Object.assign(team, { active: false, status: 'UNAVAILABLE', leaderUid: null, removedAt: timestamp, removedBy: uid, updatedAt: timestamp });
+        mirrorTeam(state, agencyId, teamId);
+        Object.assign(state.teams[teamId], { active: false, status: 'UNAVAILABLE', removedAt: timestamp });
+        return { responderUids: memberUids };
+      });
+      return { message: 'Team removed.' };
     },
   };
 }
