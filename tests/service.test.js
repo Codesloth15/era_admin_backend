@@ -1588,6 +1588,12 @@ test('one vehicle per team: from the team station, not shared, kept while respon
   await s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e1 });
   assert.equal(bfp().teams.engine1.vehicleId, e1); assert.equal(bfp().vehicles[e1].teamId, 'engine1');
   assert.equal(s.data.teams.engine1.vehicleId, e1); assert.equal(s.data.teams.engine1.agencyId, 'BFP');
+  // The maps draw the team's vehicle type when a responder's point has no marker; a type change reaches the copy too.
+  assert.equal(s.data.teams.engine1.vehicleType, 'FIRE_TRUCK');
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, type: 'AMBULANCE' }));
+  assert.equal(s.data.teams.engine1.vehicleType, 'AMBULANCE');
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, type: 'FIRE_TRUCK' }));
+  assert.equal((await s.service.agencyDispatchData('fireAdmin', 'teams')).data.engine1.vehicleType, 'FIRE_TRUCK');
   await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine2', { vehicleId: e1 }), /used by Engine 1/);
   await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine2', { vehicleId: north }), /same station/);
   await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e1, stationId: 'northStation' })), /Remove it from the team/);
@@ -1618,7 +1624,7 @@ test('team saves reach the Command Center copy of the team, including new teams'
   assert.equal(s.data.teams.engine1.name, 'Engine One'); assert.equal(s.data.teams.engine1.status, 'DISPATCHED'); assert.equal(s.data.teams.engine1.active, true);
   await s.service.saveResource('fireAdmin', 'BFP', 'teams', { name: 'Medic 1', stationId: 'fireStation' });
   const [newId] = Object.entries(s.city().agency.BFP.teams).find(([, team]) => team.name === 'Medic 1');
-  assert.deepEqual({ ...s.data.teams[newId], updatedAt: undefined }, { agencyId: 'BFP', name: 'Medic 1', stationId: 'fireStation', vehicleId: null, updatedAt: undefined });
+  assert.deepEqual({ ...s.data.teams[newId], updatedAt: undefined }, { agencyId: 'BFP', name: 'Medic 1', stationId: 'fireStation', vehicleId: null, vehicleType: null, patrol: null, patrolUid: null, updatedAt: undefined });
   s.data.teams.foreign = { agencyId: 'PNP', name: 'Police team' };
   s.city().agency.BFP.teams.foreign = { name: 'Clash' };
   await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'foreign', name: 'Taken' }), /does not belong/);
@@ -1746,4 +1752,83 @@ test('removing a team frees its members and vehicle, hides it, and keeps it for 
   await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', active: true }), /does not belong/);
   await assert.rejects(s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', name: 'Back' }), /does not belong/);
   await assert.rejects(s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'Back', members: [] }), /does not belong/);
+});
+
+test('responder app profile: own account, role, agency, station and team with leader, vehicle and members', async () => {
+  const s = await stationResourcesSetup();
+  const bfp = s.city().agency.BFP;
+  bfp.stations.fireStation = { name: 'Fire station', location: 'Bulanao', latitude: 17.4, longitude: 121.4, hotline: '160' };
+  const { id: e1 } = await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ teamId: 'engine1' }));
+  await s.service.saveTeamSetup('fireAdmin', 'BFP', { id: 'engine1', name: 'Engine 1', teamType: 'FIRE_SUPPRESSION', vehicleId: e1,
+    members: [{ uid: 'ben', role: 'LEADER' }, { uid: 'marvin', role: 'DRIVER' }] });
+  Object.assign(s.city().users.marvin, { displayName: 'Marvin', email: 'marvin@example.com', phoneNumber: '09171234567' });
+  s.city().users.ben.displayName = 'Ben';
+  const profile = await s.service.responderProfile('marvin');
+  assert.deepEqual(profile.account, { uid: 'marvin', role: 'RESPONDER', displayName: 'Marvin', email: 'marvin@example.com', phoneNumber: '09171234567',
+    position: 'DRIVER', isTeamLeader: false, active: true, birthdate: '', sex: '', residentialAddress: '', emergencyContactName: '', emergencyContactPhone: '' });
+  assert.deepEqual(profile.agency, { id: 'BFP', name: 'Philippine National Police', type: 'POLICE', hotline: '' });
+  assert.deepEqual(profile.station, { id: 'fireStation', name: 'Fire station', location: 'Bulanao', latitude: 17.4, longitude: 121.4, hotline: '160' });
+  assert.equal(profile.team.name, 'Engine 1'); assert.equal(profile.team.teamType, 'FIRE_SUPPRESSION'); assert.equal(profile.team.leaderUid, 'ben');
+  assert.equal(profile.team.vehicle.unitCode, 'E-1'); assert.equal(profile.team.vehicle.type, 'FIRE_TRUCK');
+  assert.deepEqual(profile.team.members, [
+    { uid: 'ben', displayName: 'Ben', position: 'FIREFIGHTER', isTeamLeader: true, isYou: false },
+    { uid: 'marvin', displayName: 'Marvin', position: 'DRIVER', isTeamLeader: false, isYou: true },
+  ]);
+  // Teammates' contact and personal details are not shared.
+  assert.equal(Object.hasOwn(profile.team.members[0], 'phoneNumber'), false);
+  assert.equal((await s.service.responderProfile('ben')).account.isTeamLeader, true);
+  // Without a team or station the parts are null.
+  const free = await s.service.responderProfile('mark');
+  assert.equal(free.team, null); assert.equal(free.account.position, 'DRIVER');
+  await assert.rejects(s.service.responderProfile('fireAdmin'), /Responder account required/);
+  s.city().users.mark.active = false;
+  await assert.rejects(s.service.responderProfile('mark'), /inactive/);
+});
+
+test('a patrolling responder without a team is dispatched as a one-person unit that ends with the incident', async () => {
+  const s = await responderSetup();
+  const bfp = s.city().agency.BFP;
+  const liza = { role: 'RESPONDER', active: true, agencyId: 'BFP', stationId: 'fireStation', displayName: 'Liza Daoas', position: 'FIREFIGHTER' };
+  s.city().users.liza = { ...liza }; bfp.members = { liza: { ...liza } };
+  s.city().users.ben = { ...liza, displayName: 'Ben', teamId: 'engine1' }; bfp.members.ben = { ...liza, displayName: 'Ben', teamId: 'engine1' };
+  bfp.teams = { engine1: { name: 'Engine 1', stationId: 'fireStation', active: true, status: 'AVAILABLE' } };
+  s.data.incidents = { fire: { type: 'FIRE', leadAgencyId: 'BFP', status: 'VERIFIED', version: 1, agencyAcknowledgements: { BFP: { acknowledgedBy: 'fireAdmin' } } },
+    other: { type: 'FIRE', leadAgencyId: 'BFP', status: 'VERIFIED', version: 1 } };
+  s.data.agencies = { BFP: { active: true } };
+  const dispatch = (incidentId, responderUid, by = 'fireAdmin') => s.service.agencyDispatchCommand(by, { action: 'dispatchResponder', incidentId, responderUid, expectedVersion: s.data.incidents[incidentId].version });
+
+  await assert.rejects(dispatch('other', 'liza'), /must acknowledge/);
+  assert.equal(s.city().users.liza.teamId, undefined, 'a refused dispatch leaves no unit behind');
+  assert.equal(Object.keys(bfp.teams).length, 1);
+  await assert.rejects(dispatch('fire', 'ben'), /on a team/);
+  await assert.rejects(dispatch('fire', 'liza', 'policeAdmin'), /belong|acknowledge|agency/);
+
+  const { teamId } = await dispatch('fire', 'liza');
+  const unit = s.city().agency.BFP.teams[teamId];
+  assert.equal(unit.name, 'Patrol · Liza Daoas'); assert.equal(unit.patrol, true); assert.equal(unit.patrolUid, 'liza'); assert.equal(unit.stationId, 'fireStation');
+  assert.equal(s.city().users.liza.teamId, teamId); assert.equal(s.city().agency.BFP.members.liza.teamId, teamId);
+  const assignment = Object.values(s.data.dispatch_assignments).find(item => item.teamId === teamId);
+  assert.equal(assignment.status, 'PENDING_ACKNOWLEDGMENT'); assert.equal(assignment.incidentId, 'fire');
+  assert.equal(s.data.teams[teamId].agencyId, 'BFP'); assert.equal(s.data.teams[teamId].patrol, true); assert.equal(s.data.teams[teamId].patrolUid, 'liza');
+  assert.ok(Object.values(s.data.notification_jobs).some(job => job.targetId === teamId));
+  // The responder works the assignment from their phone as a team member.
+  const [assignmentId] = Object.entries(s.data.dispatch_assignments).find(([, item]) => item.teamId === teamId);
+  await s.service.acknowledgeAssignment('liza', assignmentId);
+  assert.equal(s.data.dispatch_assignments[assignmentId].status, 'ACKNOWLEDGED');
+
+  // Resolving the incident ends the unit: the responder is back to "not on a team".
+  await s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', status: 'RESOLVED', expectedVersion: s.data.incidents.fire.version });
+  assert.equal(s.data.dispatch_assignments[assignmentId].status, 'COMPLETED');
+  assert.equal(s.city().users.liza.teamId, null); assert.equal(s.city().agency.BFP.members.liza.teamId, null);
+  assert.ok(s.city().agency.BFP.teams[teamId].removedAt); assert.equal(s.data.teams[teamId].active, false);
+  assert.equal(s.city().agency.BFP.teams[teamId].name, 'Patrol · Liza Daoas', 'kept for reports');
+  assert.equal((await s.service.dashboard('fireAdmin')).agency.teams[teamId], undefined);
+  assert.equal(s.city().users.ben.teamId, 'engine1');
+
+  // Cancelling also ends it; she can be dispatched again afterwards.
+  s.data.incidents.other.agencyAcknowledgements = { BFP: { acknowledgedBy: 'fireAdmin' } };
+  const second = await dispatch('other', 'liza');
+  assert.notEqual(second.teamId, teamId);
+  await s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'other', status: 'CANCELLED', expectedVersion: s.data.incidents.other.version });
+  assert.equal(s.city().users.liza.teamId, null); assert.ok(s.city().agency.BFP.teams[second.teamId].removedAt);
 });
