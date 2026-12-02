@@ -87,7 +87,13 @@ function routeIncident(type, location, agencies, routing = {}, travelSeconds = {
 }
 
 // An emergency created by staff by clicking the map (phone call or walk-in report).
-function staffIncidentInput(input) {
+// Priority keys of the P1–P4 scale. Staff incidents without one keep the earlier default, HIGH.
+const PRIORITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+// How an emergency from outside the citizen app reached staff: a phone call or a text message.
+const INTAKE_CHANNELS = ['PHONE_CALL', 'SMS'];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function staffIncidentInput(input, now = Date.now()) {
   if (!input || typeof input !== 'object') fail('Emergency details are required.');
   if (!INCIDENT_TYPES.includes(input.type)) fail('Choose the type of emergency.');
   const { latitude, longitude } = input;
@@ -101,8 +107,19 @@ function staffIncidentInput(input) {
     if (typeof pcode !== 'string' || !TABUK_BARANGAY_CODE.test(pcode) || typeof name !== 'string' || !name.trim() || name.length > 80) fail('Invalid barangay.');
     barangay = { name: name.trim(), pcode };
   }
+  const priority = input.priority ?? 'HIGH';
+  if (!PRIORITIES.includes(priority)) fail('Choose a priority.');
+  const intakeChannel = input.intakeChannel ?? null;
+  if (intakeChannel !== null && !INTAKE_CHANNELS.includes(intakeChannel)) fail('Invalid intake channel.');
+  // When the call came in: within the last 24 hours, allowing a few minutes of clock difference.
+  const callReceivedAt = input.callReceivedAt ?? null;
+  if (callReceivedAt !== null && (!Number.isFinite(callReceivedAt) || callReceivedAt < now - DAY_MS || callReceivedAt > now + 5 * 60 * 1000)) fail('Enter when the call came in (within the last 24 hours).');
   return {
     barangay,
+    priority,
+    intakeChannel,
+    callReceivedAt,
+    landmark: optionalText(input.landmark, 'landmark', 200),
     type: input.type,
     description: optionalText(input.description, 'description', 2000),
     latitude: round(latitude),

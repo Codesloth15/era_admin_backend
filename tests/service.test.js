@@ -1163,6 +1163,29 @@ test('agencies that responded to or had a team dispatched to an incident can fil
   await assert.rejects(s.service.submitResponseReport('policeAdmin', { ...report, incidentId: 'dispatched' }), /outside your agency/);
 });
 
+test('response reports keep scene coordinates, or take the linked incident pin when none are sent', async () => {
+  const s = await responderSetup();
+  const report = { TIME_CALL: '08:00', TIME_ARRIVAL: '08:10', DATE: '2026-11-10', NAME_OF_CALLER: 'Caller', CONCERN: 'Rescue', SCENE_LOCATION: 'Bulanao', AMBULANCE: 'Unit 1', CASUALTY: 0, TEAM: 'Team', TAG: '', patients: [], emergencyType: 'RESCUE' };
+  await assert.rejects(s.service.submitResponseReport('fireAdmin', { ...report, SCENE_LATITUDE: 17.41 }), /both the scene latitude and longitude/);
+  await assert.rejects(s.service.submitResponseReport('fireAdmin', { ...report, SCENE_LATITUDE: 51.5, SCENE_LONGITUDE: 121.44 }), /in the Philippines/);
+  await assert.rejects(s.service.submitResponseReport('fireAdmin', { ...report, SCENE_LATITUDE: '17.41', SCENE_LONGITUDE: '121.44' }), /in the Philippines/);
+
+  const typed = await s.service.submitResponseReport('fireAdmin', { ...report, SCENE_LATITUDE: 17.41234567, SCENE_LONGITUDE: 121.4441111 });
+  const saved = s.city().command_center.response_reports[typed.id];
+  assert.equal(saved.SCENE_LATITUDE, 17.412346); assert.equal(saved.SCENE_LONGITUDE, 121.444111);
+
+  const none = await s.service.submitResponseReport('fireAdmin', { ...report, SCENE_LATITUDE: '', SCENE_LONGITUDE: null });
+  assert.equal(s.city().command_center.response_reports[none.id].SCENE_LATITUDE, undefined);
+
+  s.data.incidents ||= {};
+  s.data.incidents.pinned = { type: 'FIRE', leadAgencyId: 'BFP', createdAt: 100, location: { latitude: 17.45, longitude: 121.46, address: 'Bulanao' } };
+  const fromIncident = await s.service.submitResponseReport('fireAdmin', { ...report, incidentId: 'pinned' });
+  const linked = s.city().command_center.response_reports[fromIncident.id];
+  assert.equal(linked.SCENE_LATITUDE, 17.45); assert.equal(linked.SCENE_LONGITUDE, 121.46);
+  const moved = await s.service.submitResponseReport('fireAdmin', { ...report, incidentId: 'pinned', SCENE_LATITUDE: 17.46, SCENE_LONGITUDE: 121.47 });
+  assert.equal(s.city().command_center.response_reports[moved.id].SCENE_LATITUDE, 17.46);
+});
+
 test('agency involvement also follows staff acknowledgements, events and city-level teams', async () => {
   const s = await responderSetup();
   const report = { TIME_CALL: '08:00', TIME_ARRIVAL: '08:10', DATE: '2026-11-10', NAME_OF_CALLER: 'Caller', CONCERN: 'Rescue', SCENE_LOCATION: 'Bulanao', AMBULANCE: 'Unit 1', CASUALTY: 0, TEAM: 'Team', TAG: '', patients: [] };
@@ -1362,6 +1385,32 @@ test('staff emergencies: created from a map click in the citizen incident shape,
   const agencyIncident = s.data.incidents[fromAgency.id];
   assert.equal(agencyIncident.leadAgencyId, 'PNP'); assert.equal(agencyIncident.recommendedAgencies.PNP, true);
   assert.equal(agencyIncident.description, ''); assert.equal(agencyIncident.reporterName, undefined);
+  assert.equal(agencyIncident.intakeChannel, undefined); assert.equal(agencyIncident.callReceivedAt, undefined);
+});
+
+test('staff emergencies: a logged phone call keeps its priority, landmark and call time', async () => {
+  const s = await responderSetup();
+  s.city().users.command = { role: 'COMMAND_ADMIN', active: true, displayName: 'Ops Desk' };
+  const call = { type: 'FIRE', latitude: 17.41234567, longitude: 121.4441111, intakeChannel: 'PHONE_CALL', priority: 'CRITICAL', callReceivedAt: 400, landmark: '  near the public market ' };
+
+  await assert.rejects(s.service.createStaffIncident('command', { ...call, priority: 'URGENT' }), /Choose a priority/);
+  await assert.rejects(s.service.createStaffIncident('command', { ...call, intakeChannel: 'RADIO' }), /intake channel/);
+  await assert.rejects(s.service.createStaffIncident('command', { ...call, callReceivedAt: 1000 + 10 * 60 * 1000 }), /call came in/);
+  await assert.rejects(s.service.createStaffIncident('command', { ...call, callReceivedAt: 1000 - 25 * 60 * 60 * 1000 }), /call came in/);
+  await assert.rejects(s.service.createStaffIncident('command', { ...call, landmark: 'x'.repeat(201) }), /landmark/);
+
+  const created = await s.service.createStaffIncident('command', { ...call, barangay: { name: 'Bulanao', pcode: 'PH1403213009' } });
+  const incident = s.data.incidents[created.id];
+  assert.equal(incident.priority, 'CRITICAL'); assert.equal(incident.intakeChannel, 'PHONE_CALL'); assert.equal(incident.callReceivedAt, 400);
+  assert.equal(incident.creationSource, 'STAFF_MAP');
+  assert.equal(incident.location.landmark, 'near the public market');
+  assert.equal(incident.location.address, 'Brgy. Bulanao · near the public market (17.41235, 121.44411)');
+
+  const noBarangay = await s.service.createStaffIncident('command', { ...call });
+  assert.equal(s.data.incidents[noBarangay.id].location.address, 'near the public market (17.41235, 121.44411)');
+
+  const text = await s.service.createStaffIncident('command', { ...call, intakeChannel: 'SMS' });
+  assert.equal(s.data.incidents[text.id].intakeChannel, 'SMS');
 });
 
 test('advisory affected area: citywide or a map pin with radius and name', async () => {
