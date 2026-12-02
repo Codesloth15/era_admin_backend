@@ -30,6 +30,7 @@ export function createAgencyRouter(service) {
   router.post('/dispatch-command', controller.agencyDispatchCommand);
   router.get('/location', controller.accountStation);
   router.get('/dashboard', controller.dashboard);
+  router.get('/responder/me', controller.responderProfile);
   router.post('/', controller.createAgency);
   router.post('/:code/responders', controller.createResponder);
   router.post('/:code/responders/:uid/profile', controller.updateResponderProfile);

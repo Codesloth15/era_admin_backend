@@ -4,6 +4,45 @@ import { fail, key, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
 function createAgencyDashboard(context) {
   const { repo, actor } = context;
   return {
+    // The signed-in responder's own account for the responder app: profile and role, agency, station, and team
+    // (type, leader, vehicle, members with their roles). Teammates' personal details are not included.
+    async responderProfile(uid) {
+      const user = await repo.read(`${CITY}/users/${key(uid)}`);
+      if (user?.role !== 'RESPONDER') fail('Responder account required.', 403);
+      if (user.active !== true) fail('This account is inactive.', 403);
+      const agencyId = key(user.agencyId, 'agency');
+      const agency = await repo.read(`${CITY}/agency/${agencyId}`);
+      if (!agency?.profile) fail('Agency not found.', 404);
+      const member = agency.members?.[uid] || {};
+      const teamId = member.teamId || user.teamId || null;
+      const stationId = member.stationId || user.stationId || null;
+      const teamRecord = teamId && agency.teams?.[teamId] && !agency.teams[teamId].removedAt ? agency.teams[teamId] : null;
+      const stationRecord = stationId && agency.stations?.[stationId]?.active !== false ? agency.stations?.[stationId] : null;
+      const vehicleRecord = teamRecord?.vehicleId && agency.vehicles?.[teamRecord.vehicleId]?.active !== false ? agency.vehicles?.[teamRecord.vehicleId] : null;
+      const memberUids = teamRecord ? Object.keys(agency.members || {}).filter(memberUid => agency.members[memberUid]?.role === 'RESPONDER' && agency.members[memberUid]?.teamId === teamId) : [];
+      const profiles = Object.fromEntries(await Promise.all(memberUids.map(async memberUid => [memberUid, await repo.read(`${CITY}/users/${key(memberUid)}`) || {}])));
+      const positionOf = (memberUid, record) => agency.members?.[memberUid]?.position || record?.position || 'MEMBER';
+      const location = stationRecord ? (typeof stationRecord.location === 'string' ? stationRecord.location : stationRecord.location?.address || stationRecord.location?.displayLabel || '') : '';
+      return {
+        account: {
+          uid, role: 'RESPONDER', displayName: user.displayName || '', email: user.email || '', phoneNumber: user.phoneNumber || '',
+          position: positionOf(uid, user), isTeamLeader: Boolean(teamRecord && teamRecord.leaderUid === uid), active: true,
+          birthdate: user.birthdate || '', sex: user.sex || '', residentialAddress: user.residentialAddress || '',
+          emergencyContactName: user.emergencyContactName || '', emergencyContactPhone: user.emergencyContactPhone || '',
+        },
+        agency: { id: agencyId, name: agency.profile.name || agencyId, type: agency.profile.type || '', hotline: agency.profile.hotline || '' },
+        station: stationRecord ? { id: stationId, name: stationRecord.name || '', location, latitude: stationRecord.latitude ?? null, longitude: stationRecord.longitude ?? null, hotline: stationRecord.hotline || '' } : null,
+        team: teamRecord ? {
+          id: teamId, name: teamRecord.name || '', teamType: teamRecord.teamType || null, active: teamRecord.active === true, status: teamRecord.status || 'UNAVAILABLE',
+          leaderUid: teamRecord.leaderUid || null,
+          vehicle: vehicleRecord ? { id: teamRecord.vehicleId, unitCode: vehicleRecord.unitCode || '', type: vehicleRecord.type || 'OTHER', plateNumber: vehicleRecord.plateNumber || '',
+            crew: vehicleRecord.crew ?? null, equipment: vehicleRecord.equipment || '', status: vehicleRecord.status || 'READY' } : null,
+          members: memberUids.map(memberUid => ({ uid: memberUid, displayName: profiles[memberUid].displayName || agency.members[memberUid].displayName || '',
+            position: positionOf(memberUid, profiles[memberUid]), isTeamLeader: teamRecord.leaderUid === memberUid, isYou: memberUid === uid }))
+            .sort((a, b) => Number(b.isTeamLeader) - Number(a.isTeamLeader) || Number(b.position === 'DRIVER') - Number(a.position === 'DRIVER') || a.displayName.localeCompare(b.displayName)),
+        } : null,
+      };
+    },
     async dashboard(uid) {
       const operator = await actor(uid);
       if (operator.role !== 'AGENCY_ADMIN') fail('Agency administrator required.', 403);

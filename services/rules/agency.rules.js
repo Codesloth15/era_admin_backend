@@ -269,6 +269,7 @@ function applyAgencyCommand(state, uid, input, ids, timestamp, responder = null)
         if (team?.active === true && (!simulation || team.isSimulation) && ['DISPATCHED', 'BUSY', 'ON_SCENE', 'EN_ROUTE', 'RESPONDING'].includes(team.status)
           && !Object.values(state.dispatch_assignments).some(other => other.teamId === assignment.teamId && activeAssignment(other))) team.status = 'AVAILABLE';
       }
+      releasePatrolUnits(state, Object.values(state.dispatch_assignments || {}).filter(item => item.incidentId === incidentId).map(item => item.teamId), timestamp);
       for (const job of Object.values(state.notification_jobs || {})) if (job.incidentId === incidentId && job.status === 'PENDING') { job.status = 'CANCELLED'; job.cancelledAt = timestamp; }
       const points = state.server?.['City of Tabuk']?.responder_locations || {};
       for (const [responderUid, point] of Object.entries(points)) {
@@ -308,5 +309,27 @@ function agencyTypes(input) {
 export { AGENCY_TYPES, agencyTypes };
 const CLOSED_ASSIGNMENT_STATUSES = ['COMPLETED', 'CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'];
 
+// One-person patrol units (see createPatrolUnit) end with their incident: once a unit has no active assignment left,
+// its responder is back to "not on a team" and the unit is removed (kept for reports, hidden everywhere else).
+// The web Command Center does the same in domain/emergency/incidentCommands.js (buildIncidentClosure).
+function releasePatrolUnits(state, teamIds, timestamp) {
+  const city = state.server?.['City of Tabuk'];
+  for (const teamId of new Set(teamIds.filter(Boolean))) {
+    const root = state.teams?.[teamId];
+    const agency = city?.agency?.[root?.agencyId];
+    const team = agency?.teams?.[teamId];
+    if (!team?.patrol || team.removedAt) continue;
+    if (Object.values(state.dispatch_assignments || {}).some(item => item.teamId === teamId && item.status && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status))) continue;
+    for (const [memberUid, member] of Object.entries(agency.members || {})) {
+      if (member?.teamId !== teamId) continue;
+      member.teamId = null;
+      if (city.users?.[memberUid]?.teamId === teamId) Object.assign(city.users[memberUid], { teamId: null, updatedAt: timestamp });
+    }
+    Object.assign(team, { active: false, status: 'UNAVAILABLE', leaderUid: null, removedAt: timestamp, updatedAt: timestamp });
+    Object.assign(root, { active: false, status: 'UNAVAILABLE', removedAt: timestamp, updatedAt: timestamp });
+  }
+}
+
+export { releasePatrolUnits };
 export { CLOSED_ASSIGNMENT_STATUSES, VEHICLE_TYPES, VEHICLE_STATUSES, RESPONDER_POSITIONS, TEAM_TYPES, vehicleInput, teamSetupInput };
 export { roles, retiredRoleTargets, fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, stationMapRecords, requireAgencyDispatch, agencyIncident, agencyInvolvedInIncident, applyAgencyCommand };
