@@ -44,6 +44,55 @@ function stationInput(input) {
     ...(input.hotline !== undefined ? { hotline: hotline(input.hotline) } : {}) };
 }
 
+// A station's vehicles. "In use" is not stored: a vehicle is in use while its team is on an active assignment.
+const VEHICLE_TYPES = ['FIRE_TRUCK', 'WATER_TANKER', 'AMBULANCE', 'RESCUE_VEHICLE', 'PATROL_CAR', 'MOTORCYCLE', 'BOAT', 'OTHER'];
+const VEHICLE_STATUSES = ['READY', 'UNDER_MAINTENANCE'];
+function vehicleInput(input) {
+  if (!input || typeof input !== 'object') fail('Vehicle details are required.');
+  const unitCode = str(input.unitCode, 'call sign');
+  if (unitCode.length > 20) fail('Call sign must be 20 characters or fewer.');
+  if (!VEHICLE_TYPES.includes(input.type)) fail('Choose a vehicle type.');
+  const status = input.status ?? 'READY';
+  if (!VEHICLE_STATUSES.includes(status)) fail('Invalid vehicle status.');
+  const plateNumber = str(input.plateNumber ?? '', 'plate number', false);
+  if (plateNumber.length > 20) fail('Plate number must be 20 characters or fewer.');
+  let crew = null;
+  if (input.crew !== undefined && input.crew !== null && input.crew !== '') {
+    crew = Number(input.crew);
+    if (!Number.isInteger(crew) || crew < 1 || crew > 60) fail('Crew must be a whole number from 1 to 60.');
+  }
+  const equipment = str(input.equipment ?? '', 'equipment and notes', false);
+  if (equipment.length > 300) fail('Keep equipment and notes to 300 characters or fewer.');
+  let backOn = null;
+  if (status === 'UNDER_MAINTENANCE' && input.backOn) {
+    backOn = str(input.backOn, 'return date');
+    const parsed = new Date(`${backOn}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(backOn) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== backOn) fail('Invalid return date.');
+  }
+  return { unitCode, type: input.type, plateNumber, crew, equipment, status, backOn, stationId: key(input.stationId, 'station') };
+}
+
+// A responder's role, kept on their profile. "Team leader" is set on the team instead.
+const RESPONDER_POSITIONS = ['DRIVER', 'FIREFIGHTER', 'EMT', 'RESCUER', 'POLICE_OFFICER', 'MEMBER'];
+
+// A team's kind of work. The web app fills it from the team's vehicle when none is chosen yet.
+const TEAM_TYPES = ['FIRE_SUPPRESSION', 'MEDICAL_RESPONSE', 'RESCUE', 'WATER_SUPPLY', 'WATER_RESCUE', 'POLICE_PATROL', 'RAPID_RESPONSE', 'GENERAL'];
+// The team editor saves name, type, vehicle and the full member list with each member's role in one request.
+// Role LEADER makes the member the team leader; any other role is saved on the responder's profile.
+function teamSetupInput(input) {
+  if (!input || typeof input !== 'object') fail('Team details are required.');
+  const teamType = input.teamType ? String(input.teamType) : '';
+  if (teamType && !TEAM_TYPES.includes(teamType)) fail('Choose a team type.');
+  if (!Array.isArray(input.members ?? []) || (input.members ?? []).length > 60) fail('Invalid team members.');
+  const members = (input.members ?? []).map(item => {
+    const role = item?.role || 'MEMBER';
+    if (role !== 'LEADER' && !RESPONDER_POSITIONS.includes(role)) fail('Invalid responder role.');
+    return { uid: key(item?.uid, 'responder'), role };
+  });
+  if (new Set(members.map(item => item.uid)).size !== members.length) fail('A responder is listed twice.');
+  return { name: str(input.name, 'team name'), teamType, vehicleId: input.vehicleId ? key(input.vehicleId, 'vehicle') : null, members };
+}
+
 // Personal details kept on a responder's profile. Phone is required; the rest is optional.
 const PH_MOBILE = /^(?:\+63|0)9\d{9}$/;
 const phone = (value, name, required) => {
@@ -68,7 +117,10 @@ function responderProfileInput(input, today = new Date()) {
   }
   const sex = optional(input.sex, 'sex', 10);
   if (sex && !['MALE', 'FEMALE'].includes(sex)) fail('Invalid sex.');
+  // Only a request that sends a role changes it, so older clients keep the saved one.
+  if (input.position !== undefined && input.position !== '' && !RESPONDER_POSITIONS.includes(input.position)) fail('Invalid responder role.');
   return {
+    ...(input.position !== undefined ? { position: input.position || 'MEMBER' } : {}),
     phoneNumber: phone(input.phoneNumber, 'phone number', true),
     residentialAddress: optional(input.residentialAddress, 'residential address'),
     birthdate,
@@ -218,6 +270,12 @@ function applyAgencyCommand(state, uid, input, ids, timestamp, responder = null)
           && !Object.values(state.dispatch_assignments).some(other => other.teamId === assignment.teamId && activeAssignment(other))) team.status = 'AVAILABLE';
       }
       for (const job of Object.values(state.notification_jobs || {})) if (job.incidentId === incidentId && job.status === 'PENDING') { job.status = 'CANCELLED'; job.cancelledAt = timestamp; }
+      const points = state.server?.['City of Tabuk']?.responder_locations || {};
+      for (const [responderUid, point] of Object.entries(points)) {
+        const assignment = state.dispatch_assignments?.[point.assignmentId];
+        if (point.mode === 'ASSIGNMENT' && assignment?.incidentId === incidentId &&
+          assignment.teamId === point.teamId && !activeAssignment(assignment)) delete points[responderUid];
+      }
       incident.status = input.status;
       Object.assign(incident, outcomeFields(input.status, uid, timestamp, attribution));
     } else fail('Unsupported agency command.');
@@ -248,4 +306,7 @@ function agencyTypes(input) {
   return types;
 }
 export { AGENCY_TYPES, agencyTypes };
+const CLOSED_ASSIGNMENT_STATUSES = ['COMPLETED', 'CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'];
+
+export { CLOSED_ASSIGNMENT_STATUSES, VEHICLE_TYPES, VEHICLE_STATUSES, RESPONDER_POSITIONS, TEAM_TYPES, vehicleInput, teamSetupInput };
 export { roles, retiredRoleTargets, fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, stationMapRecords, requireAgencyDispatch, agencyIncident, agencyInvolvedInIncident, applyAgencyCommand };

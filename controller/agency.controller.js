@@ -24,6 +24,12 @@ export function createAgencyController(service) {
     deactivateStation: respond(req => service.deactivateStation(req.uid, req.params.code, req.params.stationId, req.body)),
     status: respond(req => service.status(req.uid, req.params.code, req.body)),
     updateAgencyHotline: respond(req => service.updateAgencyHotline(req.uid, req.params.code, req.body)),
+    saveVehicle: respond(req => service.saveVehicle(req.uid, req.params.code, req.body)),
+    removeVehicle: respond(req => service.removeVehicle(req.uid, req.params.code, req.params.vehicleId)),
+    assignTeamVehicle: respond(req => service.assignTeamVehicle(req.uid, req.params.code, req.params.teamId, req.body)),
+    setTeamLeader: respond(req => service.setTeamLeader(req.uid, req.params.code, req.params.teamId, req.body)),
+    saveTeamSetup: respond(req => service.saveTeamSetup(req.uid, req.params.code, req.body)),
+    removeTeam: respond(req => service.removeTeam(req.uid, req.params.code, req.params.teamId)),
     saveResource: respond(req => service.saveResource(req.uid, req.params.code, req.params.collection, req.body)),
   };
 }

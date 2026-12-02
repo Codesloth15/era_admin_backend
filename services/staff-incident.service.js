@@ -49,9 +49,10 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
   }
   return {
     async createStaffIncident(uid, input) {
-      const details = staffIncidentInput(input);
+      const timestamp = now();
+      const details = staffIncidentInput(input, timestamp);
       const travelSeconds = await roadTravelSeconds(details.type, details);
-      const incidentId = id(); const eventId = id(); const auditId = id(); const timestamp = now();
+      const incidentId = id(); const eventId = id(); const auditId = id();
       await repo.transact('/', state => {
         state ||= {};
         const city = state.server?.['City of Tabuk'] || {};
@@ -68,15 +69,17 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
         const incident = {
           type: details.type,
           description: details.description,
-          priority: 'HIGH',
+          priority: details.priority,
           status: 'RECEIVED',
           isSimulation: false,
           needsOperatorVerification: false,
           location: {
             latitude: details.latitude, longitude: details.longitude,
-            address: `${details.barangay ? `Brgy. ${details.barangay.name} · pinned on map` : 'Pinned on map'} (${details.latitude.toFixed(5)}, ${details.longitude.toFixed(5)})`,
+            // "Brgy. Bulanao · near the public market (17.41235, 121.44411)"; "pinned on map" when no landmark is given.
+            address: `${[details.barangay && `Brgy. ${details.barangay.name}`, details.landmark || (details.barangay ? 'pinned on map' : 'Pinned on map')].filter(Boolean).join(' · ')} (${details.latitude.toFixed(5)}, ${details.longitude.toFixed(5)})`,
             source: 'OPERATOR_MAP', capturedAt: timestamp, updatedAt: timestamp,
             ...(details.barangay ? { barangay: details.barangay.name, barangayCode: details.barangay.pcode } : {}),
+            ...(details.landmark ? { landmark: details.landmark } : {}),
           },
           leadAgencyId,
           recommendedAgencies: { ...routed.recommendedAgencies, ...(leadAgencyId ? { [leadAgencyId]: true } : {}) },
@@ -90,6 +93,8 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
           createdAt: timestamp, updatedAt: timestamp, clientReportedAt: timestamp,
           version: 1,
         };
+        if (details.intakeChannel) incident.intakeChannel = details.intakeChannel;
+        if (details.callReceivedAt !== null) incident.callReceivedAt = details.callReceivedAt;
         if (details.reporterName) incident.reporterName = details.reporterName;
         if (details.reporterPhone) incident.reporterPhone = details.reporterPhone;
 

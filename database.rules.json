@@ -99,8 +99,63 @@
               ".validate": false
             }
           }
+        },
+        "responder_locations": {
+          ".read": "auth != null && (((root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true && root.child('server/City of Tabuk/users').child(auth.uid).child('role').val().matches(/^(SYSTEM_ADMIN|COMMAND_ADMIN)$/)) || (!root.child('server/City of Tabuk/users').child(auth.uid).exists() && root.child('users').child(auth.uid).child('active').val() === true && root.child('users').child(auth.uid).child('role').val().matches(/^(SYSTEM_ADMIN|COMMAND_ADMIN)$/))) || (root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true && root.child('server/City of Tabuk/users').child(auth.uid).child('role').val() === 'AGENCY_ADMIN' && root.child('server/City of Tabuk/users').child(auth.uid).child('authProvisioned').val() === true && query.orderByChild === 'agencyId' && query.equalTo === root.child('server/City of Tabuk/users').child(auth.uid).child('agencyId').val()))",
+          ".indexOn": [
+            "agencyId"
+          ],
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid && ((!newData.exists() && data.exists()) || (root.child('server/City of Tabuk/users').child(auth.uid).child('role').val() === 'RESPONDER' && root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true))",
+            ".validate": "newData.hasChildren(['latitude', 'longitude', 'accuracyMeters', 'teamId', 'agencyId', 'displayName', 'mode', 'capturedAt', 'updatedAt']) && ((newData.child('mode').val() === 'VOLUNTARY' && !newData.child('assignmentId').exists()) || (newData.child('mode').val() === 'ASSIGNMENT' && newData.child('assignmentId').isString() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('teamId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('agencyId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('agencyId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('isSimulation').val() !== true && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('status').val().matches(/^(PENDING_ACKNOWLEDGMENT|ACKNOWLEDGED|EN_ROUTE|ON_SCENE)$/)))",
+            "latitude": {
+              ".validate": "newData.isNumber() && newData.val() >= 4 && newData.val() <= 22"
+            },
+            "longitude": {
+              ".validate": "newData.isNumber() && newData.val() >= 116 && newData.val() <= 127"
+            },
+            "accuracyMeters": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 10000"
+            },
+            "heading": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 360"
+            },
+            "speed": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
+            },
+            "teamId": {
+              ".validate": "newData.isString() && newData.val() === root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').val()"
+            },
+            "agencyId": {
+              ".validate": "newData.isString() && newData.val() === root.child('server/City of Tabuk/users').child(auth.uid).child('agencyId').val()"
+            },
+            "displayName": {
+              ".validate": "newData.isString() && newData.val() === root.child('server/City of Tabuk/users').child(auth.uid).child('displayName').val()"
+            },
+            "mode": {
+              ".validate": "newData.val() === 'VOLUNTARY' || newData.val() === 'ASSIGNMENT'"
+            },
+            "capturedAt": {
+              ".validate": "newData.isNumber() && newData.val() >= now - 120000 && newData.val() <= now + 60000"
+            },
+            "updatedAt": {
+              ".validate": "newData.val() === now"
+            },
+            "$other": {
+              ".validate": false
+            },
+            "assignmentId": {
+              ".validate": "newData.isString()"
+            }
+          }
         }
       }
+    },
+    "dispatch_assignments": {
+      ".read": "auth != null && root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true && root.child('server/City of Tabuk/users').child(auth.uid).child('role').val() === 'RESPONDER' && root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').isString() && query.orderByChild === 'teamId' && query.equalTo === root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').val()",
+      ".indexOn": [
+        "teamId"
+      ]
     }
   }
 }

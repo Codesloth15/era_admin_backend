@@ -39,6 +39,14 @@ function createResponseReports({ repo, id, now }) {
     if (Object.hasOwn(input, 'TIME_CALL')) {
       const result = { schemaVersion: 2 };
       for (const field of ['NAME_OF_CALLER', 'CONCERN', 'SCENE_LOCATION', 'AMBULANCE', 'TEAM']) result[field] = text(input[field], field);
+      // Optional scene coordinates: both or neither, inside the Philippines, rounded to 6 decimals (about 10 cm).
+      const blank = value => value === undefined || value === null || value === '';
+      if (blank(input.SCENE_LATITUDE) !== blank(input.SCENE_LONGITUDE)) fail('Enter both the scene latitude and longitude, or neither.');
+      if (!blank(input.SCENE_LATITUDE)) {
+        const latitude = input.SCENE_LATITUDE; const longitude = input.SCENE_LONGITUDE;
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < 4 || latitude > 22 || longitude < 116 || longitude > 127) fail('Scene latitude and longitude must be a point in the Philippines.');
+        result.SCENE_LATITUDE = Math.round(latitude * 1e6) / 1e6; result.SCENE_LONGITUDE = Math.round(longitude * 1e6) / 1e6;
+      }
       result.TAG = text(input.TAG ?? '', 'TAG', false);
       result.VEHICLE_TYPE = enumValue(input.VEHICLE_TYPE, VEHICLE_TYPES, 'vehicle type');
       result.CRASH_TYPE = enumValue(input.CRASH_TYPE, CRASH_TYPES, 'crash type');
@@ -210,6 +218,11 @@ function createResponseReports({ repo, id, now }) {
           // A report on an incident takes the incident's type; a report without one needs a type from the form.
           const emergencyType = incidentId ? normalizeIncidentType(incidentsOf(state)[incidentId].type) : input.emergencyType;
           if (!INCIDENT_TYPES.includes(emergencyType)) fail('Choose the type of emergency.');
+          // Reports sent without scene coordinates (such as from the responder app) take the incident's pin.
+          const pin = incidentId ? incidentsOf(state)[incidentId].location : null;
+          if (details.SCENE_LATITUDE === undefined && Number.isFinite(pin?.latitude) && Number.isFinite(pin?.longitude)) {
+            details.SCENE_LATITUDE = Math.round(pin.latitude * 1e6) / 1e6; details.SCENE_LONGITUDE = Math.round(pin.longitude * 1e6) / 1e6;
+          }
           city.command_center ||= {}; city.command_center.response_reports ||= {};
           city.command_center.response_reports[reportId] = { ...details, emergencyType, assignmentId, incidentId, agencyId: user.agencyId,
             agencyName: city.agency[user.agencyId].profile.name || user.agencyId,
