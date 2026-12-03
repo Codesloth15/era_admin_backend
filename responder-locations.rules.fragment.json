@@ -9,7 +9,7 @@
           ],
           "$uid": {
             ".write": "auth != null && auth.uid === $uid && ((!newData.exists() && data.exists()) || (root.child('server/City of Tabuk/users').child(auth.uid).child('role').val() === 'RESPONDER' && root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true))",
-            ".validate": "newData.hasChildren(['latitude', 'longitude', 'accuracyMeters', 'teamId', 'agencyId', 'displayName', 'mode', 'capturedAt', 'updatedAt']) && ((newData.child('mode').val() === 'VOLUNTARY' && !newData.child('assignmentId').exists()) || (newData.child('mode').val() === 'ASSIGNMENT' && newData.child('assignmentId').isString() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('teamId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('agencyId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('agencyId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('isSimulation').val() !== true && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('status').val().matches(/^(PENDING_ACKNOWLEDGMENT|ACKNOWLEDGED|EN_ROUTE|ON_SCENE)$/)))",
+            ".validate": "newData.hasChildren(['latitude', 'longitude', 'accuracyMeters', 'agencyId', 'displayName', 'mode', 'capturedAt', 'updatedAt']) && (newData.hasChild('teamId') || !root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').isString()) && ((newData.child('mode').val() === 'VOLUNTARY' && !newData.child('assignmentId').exists()) || (newData.child('mode').val() === 'ASSIGNMENT' && newData.child('assignmentId').isString() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('teamId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('teamId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('agencyId').val() === root.child('server/City of Tabuk/users').child(auth.uid).child('agencyId').val() && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('isSimulation').val() !== true && root.child('dispatch_assignments').child(newData.child('assignmentId').val()).child('status').val().matches(/^(PENDING_ACKNOWLEDGMENT|ACKNOWLEDGED|EN_ROUTE|ON_SCENE)$/)))",
             "latitude": {
               ".validate": "newData.isNumber() && newData.val() >= 4 && newData.val() <= 22"
             },
@@ -48,6 +48,9 @@
             },
             "assignmentId": {
               ".validate": "newData.isString()"
+            },
+            "marker": {
+              ".validate": "newData.isString() && newData.val().matches(/^(responder|ambulance|fire_engine|rescue_vehicle|police_suv|patrol_car)$/)"
             }
           }
         }

@@ -15,6 +15,7 @@ export function createAgencyController(service) {
     agencyDispatchCommand: respond(req => service.agencyDispatchCommand(req.uid, req.body)),
     accountStation: respond(req => service.accountStation(req.uid)),
     dashboard: respond(req => service.dashboard(req.uid)),
+    responderProfile: respond(req => service.responderProfile(req.uid)),
     createResponder: respond(req => service.createResponder(req.uid, req.params.code, req.body)),
     updateResponderProfile: respond(req => service.updateResponderProfile(req.uid, req.params.code, req.params.uid, req.body)),
     assignResponderTeam: respond(req => service.assignResponderTeam(req.uid, req.params.code, req.params.uid, req.body)),

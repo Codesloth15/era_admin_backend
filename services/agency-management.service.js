@@ -20,13 +20,20 @@ const activeStations = stations => Object.fromEntries(Object.entries(stations ||
 // One Driver per team: their live position draws the team's vehicle on the map.
 const teamHasOtherDriver = (agency, users, teamId, exceptUid) => Object.entries(agency?.members || {}).some(([memberUid, member]) =>
   memberUid !== exceptUid && (member?.teamId || users?.[memberUid]?.teamId) === teamId && (member?.position || users?.[memberUid]?.position) === 'DRIVER');
+// The type of a team's vehicle (FIRE_TRUCK, AMBULANCE…), or null. The maps draw it when a responder's point has no marker.
+const teamVehicleType = (agency, team) => {
+  const vehicle = team?.vehicleId ? agency?.vehicles?.[team.vehicleId] : null;
+  return vehicle && vehicle.active !== false ? vehicle.type || null : null;
+};
 // Command Center screens and dispatch read the root team copy, so team details are copied there too.
 const mirrorTeam = (state, agencyId, teamId) => {
-  const team = state.server['City of Tabuk'].agency[agencyId].teams[teamId];
+  const agency = state.server['City of Tabuk'].agency[agencyId];
+  const team = agency.teams[teamId];
   const root = state.teams?.[teamId];
   if (root?.agencyId && root.agencyId !== agencyId) return;
   state.teams ||= {};
-  state.teams[teamId] = { ...root, agencyId, name: team.name ?? null, stationId: team.stationId ?? null, vehicleId: team.vehicleId ?? null, updatedAt: team.updatedAt ?? null };
+  state.teams[teamId] = { ...root, agencyId, name: team.name ?? null, stationId: team.stationId ?? null, vehicleId: team.vehicleId ?? null,
+    vehicleType: teamVehicleType(agency, team), patrol: team.patrol === true ? true : null, patrolUid: team.patrolUid ?? null, updatedAt: team.updatedAt ?? null };
 };
 // Every administrator can create and choose Command Center stations. An agency administrator's writes stay in their agency.
 const commandAccess = operator => {
@@ -57,6 +64,31 @@ function setTeamVehicle({ state, agency, agencyId, teamId, vehicleId, timestamp,
   if (vehicle) Object.assign(vehicle, { teamId, updatedAt: timestamp });
   Object.assign(team, { vehicleId, updatedAt: timestamp });
   mirrorTeam(state, agencyId, teamId);
+}
+
+// A one-person unit for a patrolling responder (not on a team) about to be dispatched. Called inside the dispatch
+// transaction; the dispatch checks that follow (acknowledged incident, agency boundary) still apply.
+function createPatrolUnit(state, uid, input, teamId, timestamp) {
+  const city = state.server?.['City of Tabuk'];
+  const operator = city?.users?.[uid];
+  if (operator?.role !== 'AGENCY_ADMIN' || operator.active !== true) fail('Only agency administrators can dispatch a patrolling responder.', 403);
+  const agencyId = operator.agencyId;
+  const agency = city.agency?.[agencyId];
+  if (agency?.profile?.active !== true) fail('An active agency is required.');
+  const responderUid = key(input.responderUid, 'responder');
+  const user = city.users?.[responderUid];
+  const member = agency.members?.[responderUid];
+  if (!user || !member || user.role !== 'RESPONDER' || user.agencyId !== agencyId) fail('Responder does not belong to this agency.', 403);
+  if (user.active === false || member.active === false) fail('This responder is inactive.');
+  if (member.teamId || user.teamId) fail('This responder is on a team. Dispatch their team instead.');
+  const name = user.displayName || member.displayName || 'Responder';
+  agency.teams ||= {};
+  agency.teams[teamId] = { name: `Patrol · ${name}`, stationId: member.stationId || user.stationId || null, teamType: 'GENERAL', active: true, status: 'AVAILABLE',
+    patrol: true, patrolUid: responderUid, leaderUid: responderUid, createdAt: timestamp, createdBy: uid, updatedAt: timestamp };
+  Object.assign(user, { teamId, updatedAt: timestamp });
+  member.teamId = teamId;
+  mirrorTeam(state, agencyId, teamId);
+  return teamId;
 }
 
 function createAgencyManagement(context) {
@@ -303,7 +335,7 @@ function createAgencyManagement(context) {
       const incidents = filter(state.incidents, () => true);
       const agency = state.server['City of Tabuk'].agency[user.agencyId];
       const teams = { ...filter(state.teams, own) };
-      for (const [id, team] of Object.entries(agency.teams || {})) if (team && typeof team === 'object') teams[id] = { ...teams[id], ...team, agencyId: user.agencyId };
+      for (const [id, team] of Object.entries(agency.teams || {})) if (team && typeof team === 'object') teams[id] = { ...teams[id], ...team, agencyId: user.agencyId, vehicleType: teamVehicleType(agency, team) };
       const staff = filter({ ...state.users, ...state.server['City of Tabuk'].users }, own);
       for (const [id, member] of Object.entries(agency.members || {})) if (member && typeof member === 'object' && (!member.agencyId || own(member))) staff[id] = { ...staff[id], ...member, agencyId: user.agencyId };
       // Shared pages need names and assignments, not private profile metadata.
@@ -330,11 +362,20 @@ function createAgencyManagement(context) {
       if (!Object.prototype.hasOwnProperty.call(collections, collection)) fail('Unsupported dispatch collection.', 403);
       return { data: collections[collection] };
     },
+    // action "dispatchResponder": dispatch a patrolling responder of the agency who is not on a team. A one-person unit
+    // ("Patrol · <name>") is created for them and dispatched like any team, in the same transaction, so the phone alert,
+    // Acknowledge / En route / Arrived / Resolve and reports work unchanged. The unit is removed when the incident ends.
     async agencyDispatchCommand(uid, input) {
-      const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id() };
+      const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id(), teamId: id() };
       const timestamp = now();
-      await repo.transact('/', state => applyAgencyCommand(state || {}, uid, input, ids, timestamp));
-      return { message: 'Agency dispatch command saved.' };
+      const patrol = input?.action === 'dispatchResponder';
+      await repo.transact('/', state => {
+        state ||= {};
+        if (!patrol) return applyAgencyCommand(state, uid, input, ids, timestamp);
+        const teamId = createPatrolUnit(state, uid, input, ids.teamId, timestamp);
+        return applyAgencyCommand(state, uid, { ...input, action: 'dispatch', teamId }, ids, timestamp);
+      });
+      return patrol ? { teamId: ids.teamId, message: 'Responder dispatched.' } : { message: 'Agency dispatch command saved.' };
     },
     async createResponder(uid, agencyId, input) {
       agencyId = code(agencyId);
@@ -723,6 +764,8 @@ function createAgencyManagement(context) {
         if (currentTeam && currentTeam !== targetTeam && agency.teams?.[currentTeam]) setTeamVehicle({ state, agency, agencyId, teamId: currentTeam, vehicleId: null, timestamp });
         agency.vehicles ||= {};
         agency.vehicles[vehicleId] = { ...existing, ...value, teamId: agency.vehicles[vehicleId]?.teamId ?? null, active: true, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp };
+        // A changed vehicle type reaches the Command Center's copy of the team that uses it.
+        if (agency.vehicles[vehicleId].teamId && agency.teams?.[agency.vehicles[vehicleId].teamId]) mirrorTeam(state, agencyId, agency.vehicles[vehicleId].teamId);
         if (targetTeam && targetTeam !== currentTeam) {
           if (!liveTeam(agency, targetTeam)) fail('Team does not belong to this agency.', 403);
           setTeamVehicle({ state, agency, agencyId, teamId: targetTeam, vehicleId, timestamp });

@@ -1,5 +1,5 @@
 import { CITY, INCIDENTS } from '../config/data-paths.js';
-import { fail, key } from './rules/agency.rules.js';
+import { applyCommandCenterClosure, applyCommandCenterCommand, fail, key } from './rules/agency.rules.js';
 import { roadRoutingCandidates, routeIncident, staffIncidentInput } from './rules/incident.rules.js';
 
 const COMMAND_ROLES = ['SYSTEM_ADMIN', 'COMMAND_ADMIN'];
@@ -139,6 +139,20 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
         return state;
       });
       return { message: 'Report verified and routed.' };
+    },
+    // Command Center: acknowledge, dispatch a team (input: { teamId, expectedVersion }) or change the priority
+    // (input: { priority, expectedVersion }).
+    async commandCenterCommand(uid, incidentId, action, input = {}) {
+      const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id() }; const timestamp = now();
+      await repo.transact('/', state => applyCommandCenterCommand(state || {}, uid, { ...input, action, incidentId }, ids, timestamp));
+      return { message: action === 'dispatch' ? 'Team dispatched.' : action === 'priority' ? 'Priority changed.' : 'Incident acknowledged.' };
+    },
+    // Command Center: resolve, cancel or close an incident (input: { status, expectedVersion }).
+    async closeIncident(uid, incidentId, input) {
+      const ids = { eventId: id(), auditId: id() }; const timestamp = now();
+      await repo.transact('/', state => applyCommandCenterClosure(state || {}, uid, { ...input, incidentId }, ids, timestamp));
+      const status = input?.status;
+      return { message: status === 'CLOSED' ? 'Incident closed.' : status === 'CANCELLED' ? 'Incident cancelled.' : 'Incident resolved.' };
     },
   };
 }

@@ -7,5 +7,9 @@ export function createIncidentRouter(service) {
   const controller = createIncidentController(service);
   router.post('/', controller.createStaffIncident);
   router.post('/:id/verify', controller.verifyIncident);
+  router.post('/:id/close', controller.closeIncident);
+  router.post('/:id/acknowledge', controller.acknowledgeIncident);
+  router.post('/:id/dispatch', controller.dispatchTeam);
+  router.post('/:id/priority', controller.changePriority);
   return router;
 }
