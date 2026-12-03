@@ -1,6 +1,6 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, agencyTypes } from './rules/agency.rules.js';
-import { requireAgencyDispatch, applyAgencyCommand, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
+import { requireAgencyDispatch, applyAgencyCommand, othersStillResponding, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
 
 // The emergencies an agency responds to. At least one is required, so incidents can be routed to it.
@@ -369,13 +369,22 @@ function createAgencyManagement(context) {
       const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id(), teamId: id() };
       const timestamp = now();
       const patrol = input?.action === 'dispatchResponder';
+      let agencyOnly = false;
       await repo.transact('/', state => {
         state ||= {};
-        if (!patrol) return applyAgencyCommand(state, uid, input, ids, timestamp);
+        if (!patrol) {
+          const user = state.server?.['City of Tabuk']?.users?.[uid] ?? state.users?.[uid];
+          agencyOnly = input?.action === 'close' && input.status === 'RESOLVED' && Boolean(user?.agencyId)
+            && othersStillResponding(state, input.incidentId, user);
+          return applyAgencyCommand(state, uid, input, ids, timestamp);
+        }
         const teamId = createPatrolUnit(state, uid, input, ids.teamId, timestamp);
         return applyAgencyCommand(state, uid, { ...input, action: 'dispatch', teamId }, ids, timestamp);
       });
-      return patrol ? { teamId: ids.teamId, message: 'Responder dispatched.' } : { message: 'Agency dispatch command saved.' };
+      if (patrol) return { teamId: ids.teamId, message: 'Responder dispatched.' };
+      // agencyOnly: the agency resolved its own part while another agency is still responding (see othersStillResponding).
+      if (agencyOnly) return { agencyOnly: true, message: "Your agency's response is resolved. Other teams are still responding; the incident is resolved when they finish." };
+      return { message: 'Agency dispatch command saved.' };
     },
     async createResponder(uid, agencyId, input) {
       agencyId = code(agencyId);
