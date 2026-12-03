@@ -641,6 +641,81 @@ test('Command Center verification routes a citizen report once', async () => {
   await assert.rejects(s.service.verifyIncident('command', 'report'), /already been verified/);
 });
 
+test('the Command Center cancels an emergency an agency logged from a call, releasing its team', async () => {
+  const s = await responderSetup();
+  s.city().users.command = { role: 'COMMAND_ADMIN', active: true };
+  s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'DISPATCHED' } };
+  s.data.incidents = { call: { type: 'FIRE', status: 'DISPATCHED', creationSource: 'STAFF_MAP', createdByAgencyId: 'BFP', leadAgencyId: 'BFP', intakeChannel: 'PHONE_CALL', version: 2 } };
+  s.data.dispatch_assignments = { a1: { incidentId: 'call', teamId: 'fireTeam', agencyId: 'BFP', status: 'EN_ROUTE' } };
+  s.data.notification_jobs = { j1: { incidentId: 'call', status: 'PENDING' } };
+  await assert.rejects(s.service.closeIncident('fireAdmin', 'call', { status: 'CANCELLED', expectedVersion: 2 }), /Command Center access/);
+  await assert.rejects(s.service.closeIncident('command', 'call', { status: 'CANCELLED', expectedVersion: 1 }), /Incident changed/);
+  await assert.rejects(s.service.closeIncident('command', 'call', { status: 'CLOSED', expectedVersion: 2 }), /Only resolved incidents/);
+  assert.equal((await s.service.closeIncident('command', 'call', { status: 'CANCELLED', expectedVersion: 2 })).message, 'Incident cancelled.');
+  const incident = s.data.incidents.call;
+  assert.equal(incident.status, 'CANCELLED'); assert.equal(incident.version, 3);
+  assert.equal(incident.closedBy, 'command'); assert.equal(incident.closedByAgencyName, 'Command Center');
+  assert.equal(s.data.dispatch_assignments.a1.status, 'CANCELLED');
+  assert.equal(s.data.teams.fireTeam.status, 'AVAILABLE');
+  assert.equal(s.data.notification_jobs.j1.status, 'CANCELLED');
+  assert.equal(Object.values(s.data.incident_events.call)[0].type, 'INCIDENT_CANCELLED');
+  await assert.rejects(s.service.closeIncident('command', 'call', { status: 'CLOSED', expectedVersion: 3 }), /already closed/);
+});
+
+test('the Command Center resolves and then closes an incident; agencies still cannot close', async () => {
+  const s = await responderSetup();
+  s.city().users.command = { role: 'COMMAND_ADMIN', active: true };
+  s.data.incidents = { call: { type: 'FIRE', status: 'DISPATCHED', creationSource: 'STAFF_MAP', leadAgencyId: 'BFP', version: 1 } };
+  await s.service.closeIncident('command', 'call', { status: 'RESOLVED', expectedVersion: 1 });
+  assert.equal(s.data.incidents.call.status, 'RESOLVED'); assert.equal(s.data.incidents.call.resolvedBy, 'command');
+  await assert.rejects(s.service.closeIncident('command', 'call', { status: 'CANCELLED', expectedVersion: 2 }), /already resolved/);
+  await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'call', status: 'CLOSED', expectedVersion: 2 }), /Only the Command Center/);
+  assert.equal((await s.service.closeIncident('command', 'call', { status: 'CLOSED', expectedVersion: 2 })).message, 'Incident closed.');
+  assert.equal(s.data.incidents.call.status, 'CLOSED'); assert.equal(s.data.incidents.call.closedBy, 'command');
+  await assert.rejects(s.service.closeIncident('command', 'call', { status: 'DELETED', expectedVersion: 3 }), /Invalid closing status/);
+});
+
+test('the Command Center acknowledges once, dispatches any agency team and changes priority through the backend', async () => {
+  const s = await responderSetup();
+  s.city().users.command = { role: 'COMMAND_ADMIN', active: true };
+  s.city().agency.BFP.teams = { fireTeam: { active: true, status: 'AVAILABLE' } };
+  s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'AVAILABLE' } };
+  s.data.incidents = { call: { type: 'FIRE', status: 'RECEIVED', priority: 'HIGH', leadAgencyId: 'PNP', version: 1 } };
+  await assert.rejects(s.service.commandCenterCommand('fireAdmin', 'call', 'acknowledge'), /Command Center access/);
+
+  assert.equal((await s.service.commandCenterCommand('command', 'call', 'acknowledge')).message, 'Incident acknowledged.');
+  const incident = () => s.data.incidents.call;
+  assert.equal(incident().acknowledgedBy, 'command'); assert.equal(incident().acknowledgedByAgencyName, 'Command Center'); assert.equal(incident().version, 2);
+  await s.service.commandCenterCommand('command', 'call', 'acknowledge');
+  assert.equal(incident().version, 2, 'acknowledging again changes nothing');
+
+  await assert.rejects(s.service.commandCenterCommand('command', 'call', 'dispatch', { teamId: 'fireTeam', expectedVersion: 1 }), /Incident changed/);
+  assert.equal((await s.service.commandCenterCommand('command', 'call', 'dispatch', { teamId: 'fireTeam', expectedVersion: 2 })).message, 'Team dispatched.');
+  const [assignment] = Object.values(s.data.dispatch_assignments);
+  assert.equal(assignment.teamId, 'fireTeam'); assert.equal(assignment.agencyId, 'BFP'); assert.equal(assignment.status, 'PENDING_ACKNOWLEDGMENT'); assert.equal(assignment.assignedBy, 'command');
+  assert.equal(incident().status, 'DISPATCHED'); assert.equal(s.data.teams.fireTeam.status, 'DISPATCHED'); assert.equal(s.city().agency.BFP.teams.fireTeam.status, 'DISPATCHED');
+  assert.equal(Object.values(s.data.notification_jobs)[0].status, 'PENDING');
+  await assert.rejects(s.service.commandCenterCommand('command', 'call', 'dispatch', { teamId: 'fireTeam', expectedVersion: 3 }), /not marked available|active assignment/);
+
+  await assert.rejects(s.service.commandCenterCommand('command', 'call', 'priority', { priority: 'URGENT', expectedVersion: 3 }), /Critical, High, Medium or Low/);
+  assert.equal((await s.service.commandCenterCommand('command', 'call', 'priority', { priority: 'CRITICAL', expectedVersion: 3 })).message, 'Priority changed.');
+  assert.equal(incident().priority, 'CRITICAL'); assert.equal(incident().version, 4);
+  const changed = Object.values(s.data.incident_events.call).find(event => event.type === 'PRIORITY_CHANGED');
+  assert.equal(changed.fromPriority, 'HIGH'); assert.equal(changed.toPriority, 'CRITICAL');
+});
+
+test('Command Center dispatch refuses a team of an inactive agency, even when an old agency record says active', async () => {
+  const s = await responderSetup();
+  s.city().users.command = { role: 'COMMAND_ADMIN', active: true };
+  s.city().agency.BFP.profile.active = false;
+  s.data.agencies = { BFP: { active: true } };
+  s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'AVAILABLE' } };
+  s.data.incidents = { call: { type: 'FIRE', status: 'RECEIVED', version: 1 } };
+  await assert.rejects(s.service.commandCenterCommand('command', 'call', 'dispatch', { teamId: 'fireTeam', expectedVersion: 1 }), /inactive or missing/);
+  s.data.incidents.call.status = 'CLOSED';
+  await assert.rejects(s.service.commandCenterCommand('command', 'call', 'priority', { priority: 'LOW', expectedVersion: 1 }), /cannot change priority/);
+});
+
 // BFP's station is nearest in a straight line; the fake road service says PNP's station is faster to drive from.
 async function roadRoutingSetup(roadRouting) {
   const s = await responderSetup({ roadRouting });

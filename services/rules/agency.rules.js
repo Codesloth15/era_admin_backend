@@ -297,6 +297,130 @@ function applyAgencyCommand(state, uid, input, ids, timestamp, responder = null)
   state.audit_logs ||= {}; state.audit_logs[ids.auditId] = { action: type, actorId: uid, resourceId: incidentId, timestamp, isSimulation: simulation, ...attribution, ...detail };
   return state;
 }
+// The Command Center ends an incident: RESOLVED (field work done, teams released), CANCELLED (final) or CLOSED (final
+// sign-off on a resolved incident). Same rules as the web's buildIncidentClosure, which used to write this from the
+// browser; running it here means database rules can't refuse it. Agency checks (lead agency, own team) don't apply.
+const COMMAND_ROLES = ['SYSTEM_ADMIN', 'COMMAND_ADMIN'];
+// An active Command Center or System Administrator account (the city profile wins over the older root copy).
+function requireCommandCenter(state, uid) {
+  const city = state.server?.['City of Tabuk'] || {};
+  const user = city.users?.[uid] ?? state.users?.[uid];
+  if (!(user?.active === true && COMMAND_ROLES.includes(user.role))) fail('Command Center access is required.', 403);
+  const attribution = { agencyId: user.agencyId || null, agencyName: (user.agencyId && city.agency?.[user.agencyId]?.profile?.name) || user.agencyId || 'Command Center' };
+  return { city, user, attribution };
+}
+const INCIDENT_PRIORITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+const RESPONSE_FINISHED = ['RESOLVED', 'CANCELLED', 'CLOSED'];
+
+// The Command Center acknowledges, dispatches any agency's team, or changes an incident's priority. Same rules as the
+// web's buildIncidentAcknowledgement, buildDispatch and buildIncidentPriorityChange, which used to write these from
+// the browser. Input: { action: 'acknowledge' | 'dispatch' | 'priority', incidentId, teamId?, priority?, expectedVersion? }.
+function applyCommandCenterCommand(state, uid, input, ids, timestamp) {
+  const { city, attribution } = requireCommandCenter(state, uid);
+  const incidentId = key(input?.incidentId, 'incident ID');
+  const incident = state.incidents?.[incidentId];
+  if (!incident) fail('Incident no longer exists.', 404);
+  const simulation = incident.isSimulation === true;
+  let type; let detail = {};
+  if (input.action === 'acknowledge') {
+    // The first acknowledgement is kept; acknowledging again, or a finished incident, changes nothing.
+    if (RESPONSE_FINISHED.includes(incident.status) || incident.status === 'ACKNOWLEDGED' || (Number.isFinite(incident.acknowledgedAt) && incident.acknowledgedAt > 0)) return state;
+    Object.assign(incident, { acknowledgedAt: timestamp, acknowledgedBy: uid, acknowledgedByAgencyId: attribution.agencyId, acknowledgedByAgencyName: attribution.agencyName });
+    type = 'INCIDENT_ACKNOWLEDGED';
+  } else if (input.action === 'dispatch') {
+    if (RESPONSE_FINISHED.includes(incident.status)) fail('Resolved or closed incidents cannot be dispatched.', 409);
+    if ((incident.version || 0) !== input.expectedVersion) fail('Incident changed. Review its latest details before dispatching.', 409);
+    const teamId = key(input.teamId, 'team ID');
+    const team = state.teams?.[teamId];
+    // The agency's current profile decides whether it is active; the old root agencies/ copy only when there is none.
+    const agencyProfile = city.agency?.[team?.agencyId]?.profile;
+    const agencyActive = agencyProfile ? agencyProfile.active === true : state.agencies?.[team?.agencyId]?.active === true;
+    if (!team || !agencyActive) fail('Team agency is inactive or missing.');
+    // The agency's own team record wins over the root copy, as on the agency dispatch screen.
+    const current = { ...team, ...city.agency?.[team.agencyId]?.teams?.[teamId] };
+    if (current.active !== true || current.removedAt) fail('Team is inactive.');
+    if (Boolean(current.isSimulation) !== simulation) fail('Simulation and live operations must use separate teams.');
+    if (current.status !== 'AVAILABLE') fail('Team is not marked available.');
+    if (Object.values(state.dispatch_assignments || {}).some(item => item.teamId === teamId && item.status && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status))) fail('Team already has an active assignment.');
+    const agencyName = agencyProfile?.name || state.agencies?.[team.agencyId]?.name || team.agencyId;
+    state.dispatch_assignments ||= {};
+    state.dispatch_assignments[ids.assignmentId] = { incidentId, teamId, agencyId: team.agencyId, agencyName, status: 'PENDING_ACKNOWLEDGMENT', assignedBy: uid, assignedAt: timestamp, isSimulation: simulation };
+    for (const [collection, parent, child] of [['incident_assignments', incidentId, ids.assignmentId], ['team_assignments', teamId, ids.assignmentId], ['agency_incidents', team.agencyId, incidentId]]) {
+      state[collection] ||= {}; state[collection][parent] ||= {}; state[collection][parent][child] = true;
+    }
+    state.notification_jobs ||= {};
+    state.notification_jobs[ids.jobId] = { incidentId, assignmentId: ids.assignmentId, targetType: 'TEAM', targetId: teamId, status: simulation ? 'SIMULATED' : 'PENDING', attempts: 0, createdAt: timestamp, isSimulation: simulation };
+    team.status = 'DISPATCHED';
+    if (city.agency?.[team.agencyId]?.teams?.[teamId]) city.agency[team.agencyId].teams[teamId].status = 'DISPATCHED';
+    if (['RECEIVED', 'VERIFIED'].includes(incident.status)) incident.status = 'DISPATCHED';
+    type = 'TEAM_DISPATCHED';
+    // The dispatch is attributed to the team's agency, as before.
+    Object.assign(attribution, { agencyId: team.agencyId, agencyName });
+    detail = { assignmentId: ids.assignmentId, teamId };
+  } else if (input.action === 'priority') {
+    if (!INCIDENT_PRIORITIES.includes(input.priority)) fail('Choose Critical, High, Medium or Low priority.');
+    if (RESPONSE_FINISHED.includes(incident.status)) fail('Resolved or closed incidents cannot change priority.', 409);
+    if ((incident.version || 0) !== input.expectedVersion) fail('Incident changed. Review its latest details before changing the priority.', 409);
+    if (incident.priority === input.priority) return state;
+    detail = { fromPriority: incident.priority || null, toPriority: input.priority };
+    Object.assign(incident, { priority: input.priority, priorityChangedAt: timestamp, priorityChangedBy: uid });
+    type = 'PRIORITY_CHANGED';
+  } else fail('Unsupported Command Center command.');
+  incident.version = (incident.version || 0) + 1; incident.updatedAt = timestamp;
+  state.incident_events ||= {}; state.incident_events[incidentId] ||= {};
+  state.incident_events[incidentId][ids.eventId] = { type, actorId: uid, timestamp, isSimulation: simulation, ...attribution, ...detail };
+  state.audit_logs ||= {}; state.audit_logs[ids.auditId] = { action: type, actorId: uid, resourceId: incidentId, timestamp, isSimulation: simulation, ...attribution, ...detail };
+  return state;
+}
+export { applyCommandCenterCommand };
+
+function applyCommandCenterClosure(state, uid, input, ids, timestamp) {
+  const { city, attribution } = requireCommandCenter(state, uid);
+  const status = input?.status;
+  if (!['RESOLVED', 'CANCELLED', 'CLOSED'].includes(status)) fail('Invalid closing status.');
+  const incidentId = key(input.incidentId, 'incident ID');
+  const incident = state.incidents?.[incidentId];
+  if (!incident) fail('Incident no longer exists.', 404);
+  if (['CANCELLED', 'CLOSED'].includes(incident.status)) fail('Incident is already closed.', 409);
+  if (status === 'CLOSED' && incident.status !== 'RESOLVED') fail('Only resolved incidents can be closed.', 409);
+  if (status !== 'CLOSED' && incident.status === 'RESOLVED') fail('Incident is already resolved.', 409);
+  if ((incident.version || 0) !== input.expectedVersion) fail('Incident changed. Review its latest details before closing.', 409);
+  const simulation = incident.isSimulation === true;
+  const activeAssignment = item => item.status && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status);
+  for (const assignment of Object.values(state.dispatch_assignments || {})) {
+    if (assignment.incidentId !== incidentId || !activeAssignment(assignment)) continue;
+    assignment.status = status === 'CANCELLED' ? 'CANCELLED' : 'COMPLETED'; assignment.completedAt = timestamp;
+    const team = state.teams?.[assignment.teamId];
+    if (team?.active === true && (!simulation || team.isSimulation) && ['DISPATCHED', 'BUSY', 'ON_SCENE', 'EN_ROUTE', 'RESPONDING'].includes(team.status)
+      && !Object.values(state.dispatch_assignments).some(other => other.teamId === assignment.teamId && activeAssignment(other))) team.status = 'AVAILABLE';
+  }
+  releasePatrolUnits(state, Object.values(state.dispatch_assignments || {}).filter(item => item.incidentId === incidentId).map(item => item.teamId), timestamp);
+  for (const job of Object.values(state.notification_jobs || {})) if (job.incidentId === incidentId && job.status === 'PENDING') { job.status = 'CANCELLED'; job.cancelledAt = timestamp; }
+  const points = city.responder_locations || {};
+  for (const [responderUid, point] of Object.entries(points)) {
+    const assignment = state.dispatch_assignments?.[point?.assignmentId];
+    if (point?.mode === 'ASSIGNMENT' && assignment?.incidentId === incidentId && assignment.teamId === point.teamId && !activeAssignment(assignment)) delete points[responderUid];
+  }
+  // Incidents resolved before closing was separate keep their resolver in the closedBy fields: move it on close.
+  const legacy = status === 'CLOSED' && !incident.resolvedAt && incident.closedAt
+    ? { resolvedBy: incident.closedBy ?? null, resolvedAt: incident.closedAt, resolvedByAgencyId: incident.closedByAgencyId ?? null, resolvedByAgencyName: incident.closedByAgencyName ?? null }
+    : {};
+  const outcome = { ...legacy, ...outcomeFields(status, uid, timestamp, attribution) };
+  Object.assign(incident, outcome, { status, version: (incident.version || 0) + 1, updatedAt: timestamp });
+  const commandCenter = city.command_center;
+  const closure = { status, ...outcome, version: incident.version, updatedAt: timestamp };
+  if (commandCenter?.incidents?.[incidentId]) Object.assign(commandCenter.incidents[incidentId], closure);
+  for (const [feedId, entry] of Object.entries(commandCenter?.incident_feed || {})) {
+    if (entry && typeof entry === 'object' && (entry.incidentId || feedId) === incidentId) Object.assign(entry, closure);
+  }
+  const type = `INCIDENT_${status}`;
+  state.incident_events ||= {}; state.incident_events[incidentId] ||= {};
+  state.incident_events[incidentId][ids.eventId] = { type, actorId: uid, timestamp, isSimulation: simulation, ...attribution };
+  state.audit_logs ||= {}; state.audit_logs[ids.auditId] = { action: type, actorId: uid, resourceId: incidentId, timestamp, isSimulation: simulation, ...attribution };
+  return state;
+}
+export { applyCommandCenterClosure };
+
 // An agency can have several types. The first one is also kept as its main `type`.
 const AGENCY_TYPES = ['PUBLIC_SAFETY', 'FIRE', 'RESCUE', 'POLICE', 'MEDICAL', 'DISASTER', 'OTHER'];
 function agencyTypes(input) {
