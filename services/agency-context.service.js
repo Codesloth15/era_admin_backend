@@ -1,5 +1,5 @@
 import { CITY } from '../config/data-paths.js';
-import { fail, key } from './rules/agency.rules.js';
+import { fail, key, syncPublicHotlines } from './rules/agency.rules.js';
 
 function createAgencyContext({ repository: repo, auth, files, roadRouting, id, now = Date.now }) {
   const profile = async uid => (await repo.read(`${CITY}/users/${uid}`)) ?? (await repo.read(`users/${uid}`));
@@ -26,6 +26,8 @@ function createAgencyContext({ repository: repo, auth, files, roadRouting, id, n
       permit(current, agencyId, systemOnly, stationAccess);
       if (current.role === 'AGENCY_ADMIN' && !state.agency?.[current.agencyId]?.profile?.active) fail('Agency is inactive.', 403);
       change(state, current);
+      // Agency, station and hotline changes all pass here: keep the citizens' hotline list current.
+      syncPublicHotlines(state);
       state.command_center ||= {}; state.command_center.audit_logs ||= {};
       state.command_center.audit_logs[auditId] = { actorUid: uid, targetUid: targetUid || null, agencyId: agencyId || null, action, timestamp };
       return state;

@@ -32,14 +32,17 @@ const startServer = () => {
   const firebaseApp = initializeFirebase(config);
   const dependencies = createFirebaseDependencies(process.env, firebaseApp);
 
+  const service = createService({ ...dependencies, roadRouting: createRoadRouting(config.routingUrl), id: randomUUID });
   const app = createApp({
-    service: createService({ ...dependencies, roadRouting: createRoadRouting(config.routingUrl), id: randomUUID }),
+    service,
     auth: dependencies.auth,
     corsOrigins: config.corsOrigins,
   });
   if (!config.corsOrigins.length) console.warn('CORS_ALLOWED_ORIGINS is not set: browsers on other sites will be refused.');
 
   startAlertNotifications(dependencies);
+  // Citizens' hotline list: rebuilt once at startup; saves keep it current afterwards.
+  service.syncPublicHotlines().catch(error => console.error('Public hotline list was not rebuilt.', error));
   app.listen(config.port, () => console.log(`Server running on port ${config.port}`));
 };
 

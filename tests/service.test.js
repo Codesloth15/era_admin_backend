@@ -108,6 +108,10 @@ test('command admins manage stations and responder assignments without privilege
   assert.equal(s.city().agency.BFP.members[responder.uid].stationId, 'newStation');
   assert.equal(s.city().agency.BFP.responders[responder.uid].stationId, 'newStation');
   assert.equal((await s.service.list('command')).agencies.length, 2);
+  // The list carries each agency's active vehicles (for the Agencies & stations page); removed ones are left out.
+  s.city().agency.BFP.vehicles = { truck: { type: 'FIRE_TRUCK', stationId: 'newStation' }, old: { type: 'AMBULANCE', active: false } };
+  const bfp = (await s.service.list('command')).agencies.find(agency => agency.id === 'BFP');
+  assert.deepEqual(Object.keys(bfp.vehicles), ['truck']);
   await assert.rejects(s.service.assignStation('command', 'PNP', { uid: responder.uid, stationId: null }), /does not belong/);
   await assert.rejects(s.service.assignStation('command', 'BFP', { uid: responder.uid, stationId: 'missing' }), /Station does not belong/);
   await assert.rejects(s.service.saveResource('command', 'BFP', 'teams', { name: 'Team' }), /permission/);
@@ -388,6 +392,36 @@ test('owner admin creation rechecks access and cleans up Auth after a failed sav
   await assert.rejects(s.service.createAgencyAdmin('root', 'BFP', s.input), /permission/);
   assert.equal(s.accounts.size, 0);
   assert.equal(Object.values(s.city().users).some(user => user.email === 'fire@example.com'), false);
+});
+
+test('citizens get a public hotline list of active agencies, their stations and Command Center stations, kept current on save', async () => {
+  const s = await responderSetup();
+  const list = () => s.city().public_hotlines || {};
+  await s.service.updateAgencyHotline('root', 'BFP', { hotline: '160' });
+  await s.service.updateAgencyHotline('root', 'PNP', { hotline: '117' });
+  assert.equal(list().agency_BFP.kind, 'AGENCY'); assert.equal(list().agency_BFP.hotline, '160');
+  assert.equal(list().agency_BFP.agencyName, s.city().agency.BFP.profile.name);
+  // A station hotline is listed under its agency; a station without a number is not listed.
+  s.city().agency.BFP.stations.northStation = { name: 'North station', location: 'Tabuk', latitude: 17.4, longitude: 121.4 };
+  await s.service.saveResource('fireAdmin', 'BFP', 'stations', { id: 'fireStation', name: 'Fire station', location: 'Tabuk', latitude: 17.41, longitude: 121.41, hotline: '0977 622 6185' });
+  assert.deepEqual(list().station_fireStation, { kind: 'STATION', agencyId: 'BFP', agencyName: list().agency_BFP.agencyName, name: 'Fire station', types: list().agency_BFP.types, hotline: '0977 622 6185' });
+  assert.equal(list().station_northStation, undefined);
+  // Only names and numbers: nothing else from the agency profile.
+  assert.deepEqual(Object.keys(list().agency_BFP).sort(), ['agencyId', 'agencyName', 'hotline', 'kind', 'name', 'types']);
+  // An inactive agency and a removed station drop out; a removed hotline drops out.
+  await s.service.status('root', 'PNP', { active: false });
+  assert.equal(list().agency_PNP, undefined);
+  s.city().agency.BFP.stations.northStation.hotline = '(074) 627-0001';
+  await s.service.deactivateStation('fireAdmin', 'BFP', 'fireStation', { confirmation: 'Fire station' });
+  assert.equal(list().station_fireStation, undefined);
+  await s.service.updateAgencyHotline('fireAdmin', 'BFP', { hotline: '' });
+  assert.equal(list().agency_BFP, undefined);
+  // The startup rebuild publishes numbers saved before the list existed, including Command Center stations.
+  s.city().command_stations = { cc: { name: 'CDRRMO Command Center', hotline: '911', active: true }, old: { name: 'Old', hotline: '912', active: false } };
+  await s.service.syncPublicHotlines();
+  assert.deepEqual(list().command_cc, { kind: 'COMMAND_CENTER', agencyName: 'Command Center', name: 'CDRRMO Command Center', types: [], hotline: '911' });
+  assert.equal(list().command_old, undefined);
+  assert.equal(list().station_northStation.hotline, '(074) 627-0001');
 });
 
 test('agency admins remove a station by hiding it and unassigning its teams and people', async () => {
