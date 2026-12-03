@@ -879,6 +879,62 @@ test('a responder on the assigned team resolves the incident; only the Command C
   await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', expectedVersion: incident.version, status: 'CANCELLED' }), /already resolved/);
 });
 
+test('with several agencies on an incident, each agency resolves its own part; the last one resolves the incident', async () => {
+  const s = await responderSetup();
+  s.city().users.responder = { role: 'RESPONDER', agencyId: 'BFP', teamId: 'fireTeam', active: true };
+  s.data.incidents = { fire: { leadAgencyId: 'BFP', status: 'DISPATCHED', version: 3, agencyAcknowledgements: { BFP: { acknowledgedAt: 1 }, PNP: { acknowledgedAt: 2 } } } };
+  s.data.teams = { fireTeam: { agencyId: 'BFP', active: true, status: 'ON_SCENE' }, policeTeam: { agencyId: 'PNP', active: true, status: 'ON_SCENE' } };
+  s.data.dispatch_assignments = {
+    a1: { incidentId: 'fire', agencyId: 'BFP', teamId: 'fireTeam', status: 'ON_SCENE', assignedAt: 100 },
+    a2: { incidentId: 'fire', agencyId: 'PNP', teamId: 'policeTeam', status: 'ON_SCENE', assignedAt: 110 },
+  };
+  s.data.notification_jobs = { j1: { incidentId: 'fire', assignmentId: 'a1', status: 'PENDING' }, j2: { incidentId: 'fire', assignmentId: 'a2', status: 'PENDING' } };
+  s.city().responder_locations = { fire: { mode: 'ASSIGNMENT', assignmentId: 'a1', teamId: 'fireTeam' }, police: { mode: 'ASSIGNMENT', assignmentId: 'a2', teamId: 'policeTeam' } };
+
+  // A BFP responder finishes: only BFP's team is released; PNP keeps working and the incident stays open.
+  assert.match((await s.service.resolveAssignment('responder', 'a1')).message, /Other teams are still responding/);
+  const incident = s.data.incidents.fire;
+  assert.equal(incident.status, 'DISPATCHED'); assert.equal(incident.resolvedAt, undefined); assert.equal(incident.version, 4);
+  assert.equal(s.data.dispatch_assignments.a1.status, 'COMPLETED'); assert.ok(s.data.dispatch_assignments.a1.completedAt > 0);
+  assert.equal(s.data.dispatch_assignments.a2.status, 'ON_SCENE');
+  assert.equal(s.data.teams.fireTeam.status, 'AVAILABLE'); assert.equal(s.data.teams.policeTeam.status, 'ON_SCENE');
+  assert.equal(s.data.notification_jobs.j1.status, 'CANCELLED'); assert.equal(s.data.notification_jobs.j2.status, 'PENDING');
+  assert.equal(s.city().responder_locations.fire, undefined); assert.equal(s.city().responder_locations.police.assignmentId, 'a2');
+  const events = Object.values(s.data.incident_events.fire);
+  assert.ok(events.some(event => event.type === 'TEAM_RESPONSE_RESOLVED' && event.agencyId === 'BFP' && event.teamId === 'fireTeam'));
+  assert.ok(!events.some(event => event.type === 'INCIDENT_RESOLVED'));
+  // BFP has nothing left to finish.
+  await assert.rejects(s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', expectedVersion: 4, status: 'RESOLVED' }), /already done/);
+  // An agency admin gets told the same through agencyOnly.
+  s.data.dispatch_assignments.a3 = { incidentId: 'fire', agencyId: 'BFP', teamId: 'fireTeam', status: 'ON_SCENE', assignedAt: 120 };
+  assert.equal((await s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'fire', expectedVersion: 4, status: 'RESOLVED' })).agencyOnly, true);
+  assert.equal(s.data.dispatch_assignments.a3.status, 'COMPLETED'); assert.equal(s.data.incidents.fire.status, 'DISPATCHED');
+  assert.ok(Object.values(s.data.incident_events.fire).some(event => event.type === 'AGENCY_RESPONSE_RESOLVED' && event.agencyId === 'BFP'));
+
+  // PNP, the last agency, resolves the incident.
+  assert.equal((await s.service.agencyDispatchCommand('policeAdmin', { action: 'close', incidentId: 'fire', expectedVersion: 5, status: 'RESOLVED' })).message, 'Agency dispatch command saved.');
+  assert.equal(s.data.incidents.fire.status, 'RESOLVED'); assert.equal(s.data.incidents.fire.resolvedByAgencyId, 'PNP');
+  assert.equal(s.data.dispatch_assignments.a2.status, 'COMPLETED'); assert.equal(s.data.teams.policeTeam.status, 'AVAILABLE');
+});
+
+test('with two teams of one agency on an incident, a responder resolves only their own team', async () => {
+  const s = await responderSetup();
+  s.city().users.responder = { role: 'RESPONDER', agencyId: 'BFP', teamId: 'team1', active: true };
+  s.city().users.responder2 = { role: 'RESPONDER', agencyId: 'BFP', teamId: 'team2', active: true };
+  s.data.incidents = { crash: { leadAgencyId: 'BFP', status: 'DISPATCHED', version: 1 } };
+  s.data.teams = { team1: { agencyId: 'BFP', active: true, status: 'ON_SCENE' }, team2: { agencyId: 'BFP', active: true, status: 'EN_ROUTE' } };
+  s.data.dispatch_assignments = {
+    a1: { incidentId: 'crash', agencyId: 'BFP', teamId: 'team1', status: 'ON_SCENE', assignedAt: 100 },
+    a2: { incidentId: 'crash', agencyId: 'BFP', teamId: 'team2', status: 'EN_ROUTE', assignedAt: 110 },
+  };
+  assert.match((await s.service.resolveAssignment('responder', 'a1')).message, /Other teams are still responding/);
+  assert.equal(s.data.dispatch_assignments.a1.status, 'COMPLETED'); assert.equal(s.data.dispatch_assignments.a2.status, 'EN_ROUTE');
+  assert.equal(s.data.teams.team1.status, 'AVAILABLE'); assert.equal(s.data.incidents.crash.status, 'DISPATCHED');
+  // The last team resolves the incident.
+  assert.equal((await s.service.resolveAssignment('responder2', 'a2')).message, 'Incident resolved. The Command Center will close it.');
+  assert.equal(s.data.incidents.crash.status, 'RESOLVED'); assert.equal(s.data.dispatch_assignments.a2.status, 'COMPLETED');
+});
+
 test('agency admins create Firebase responders in their own agency with no approval or password in data', async () => {
   const s = await responderSetup();
   const result = await s.service.createResponder('fireAdmin', 'bfp', { ...s.input, agencyId: 'PNP', uid: 'forged' });
