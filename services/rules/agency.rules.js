@@ -35,6 +35,35 @@ const hotline = value => {
   if (!/^\+?[\d\s().-]+$/.test(text) || digits.length < 3 || digits.length > 15) fail('Enter a hotline such as 911, (074) 627-1234 or 0917 123 4567.');
   return text;
 };
+// The hotline list citizens read, at server/City of Tabuk/public_hotlines (rebuilt by syncPublicHotlines). One entry
+// per number:
+// - each active agency's hotline (kind AGENCY);
+// - each of its active stations' hotlines (kind STATION, with the agency);
+// - each active Command Center station's hotline (kind COMMAND_CENTER).
+// Names and numbers only, nothing private. Entries without a number are left out.
+function publicHotlines(city) {
+  const entries = {};
+  const add = (id, entry) => { if (entry.hotline) entries[id] = entry; };
+  for (const [agencyId, agency] of Object.entries(city?.agency || {})) {
+    const profile = agency?.profile;
+    if (!profile || profile.active !== true) continue;
+    const agencyName = profile.name || agencyId;
+    const types = Array.isArray(profile.types) && profile.types.length ? profile.types : profile.type ? [profile.type] : [];
+    add(`agency_${agencyId}`, { kind: 'AGENCY', agencyId, agencyName, name: agencyName, types, hotline: profile.hotline || '' });
+    for (const [stationId, station] of Object.entries(agency.stations || {})) {
+      if (!station || typeof station !== 'object' || station.active === false || station.isSimulation === true) continue;
+      add(`station_${stationId}`, { kind: 'STATION', agencyId, agencyName, name: station.name || agencyName, types, hotline: station.hotline || '' });
+    }
+  }
+  for (const [stationId, station] of Object.entries(city?.command_stations || {})) {
+    if (!station || typeof station !== 'object' || station.active === false) continue;
+    add(`command_${stationId}`, { kind: 'COMMAND_CENTER', agencyName: 'Command Center', name: station.name || 'Command Center', types: [], hotline: station.hotline || '' });
+  }
+  return entries;
+}
+// Rebuilds the citizens' hotline list inside a transaction on the city branch.
+const syncPublicHotlines = city => { if (city && typeof city === 'object') city.public_hotlines = publicHotlines(city); };
+
 function stationInput(input) {
   if (input.latitude === '' || input.longitude === '' || input.latitude == null || input.longitude == null
     || !Number.isFinite(Number(input.latitude)) || !Number.isFinite(Number(input.longitude))
@@ -480,4 +509,4 @@ function releasePatrolUnits(state, teamIds, timestamp) {
 
 export { releasePatrolUnits };
 export { CLOSED_ASSIGNMENT_STATUSES, VEHICLE_TYPES, VEHICLE_STATUSES, RESPONDER_POSITIONS, TEAM_TYPES, vehicleInput, teamSetupInput };
-export { roles, retiredRoleTargets, fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, stationMapRecords, requireAgencyDispatch, agencyIncident, agencyInvolvedInIncident, applyAgencyCommand, othersStillResponding };
+export { roles, retiredRoleTargets, fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, stationMapRecords, requireAgencyDispatch, agencyIncident, agencyInvolvedInIncident, applyAgencyCommand, othersStillResponding, publicHotlines, syncPublicHotlines };

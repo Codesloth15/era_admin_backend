@@ -1,6 +1,6 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, agencyTypes } from './rules/agency.rules.js';
-import { requireAgencyDispatch, applyAgencyCommand, othersStillResponding, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
+import { requireAgencyDispatch, applyAgencyCommand, othersStillResponding, syncPublicHotlines, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
 
 // The emergencies an agency responds to. At least one is required, so incidents can be routed to it.
@@ -108,6 +108,15 @@ function createAgencyManagement(context) {
     });
   }
   return {
+    // Rebuilds server/City of Tabuk/public_hotlines from the current agencies and stations (run once at startup, so
+    // hotlines saved before the list existed are published too).
+    async syncPublicHotlines() {
+      await repo.transact(CITY, state => {
+        if (!state) return state;
+        syncPublicHotlines(state);
+        return state;
+      });
+    },
     async stationDirectory(uid) {
       const operator = await actor(uid);
       const [legacy, shared, agencies, commandStations] = await Promise.all([repo.read('stations'), repo.read(`${CITY}/stations`), repo.read(`${CITY}/agency`), repo.read(`${CITY}/command_stations`)]);
@@ -492,7 +501,9 @@ function createAgencyManagement(context) {
       }]));
       const agencies = await Promise.all(agencyIds.map(async agencyId => {
         const agency = await repo.read(`${CITY}/agency/${agencyId}`);
-        return { ...agency?.profile, id: agencyId, stations: activeStations(agency?.stations), teams: Object.fromEntries(Object.entries(agency?.teams || {}).filter(([, team]) => !team?.removedAt)), members: withProfiles(agency?.members) };
+        // Vehicles: the active ones (removed vehicles keep active: false), for the Agencies & stations page counts.
+        const vehicles = Object.fromEntries(Object.entries(agency?.vehicles || {}).filter(([, vehicle]) => vehicle && vehicle.active !== false));
+        return { ...agency?.profile, id: agencyId, stations: activeStations(agency?.stations), teams: Object.fromEntries(Object.entries(agency?.teams || {}).filter(([, team]) => !team?.removedAt)), vehicles, members: withProfiles(agency?.members) };
       }));
       // Invitations are private and served only after checking agency membership.
       const invitations = Object.entries(await repo.read(`${CITY}/agency_invitations`) || {})
@@ -745,6 +756,7 @@ function createAgencyManagement(context) {
           ...Object.values(agency.responders || {}),
         ];
         for (const record of placed) if (record?.stationId === stationId) record.stationId = null;
+        syncPublicHotlines(city);
         city.command_center ||= {}; city.command_center.audit_logs ||= {};
         city.command_center.audit_logs[auditId] = { actorUid: uid, agencyId, resourceId: stationId, action: 'STATION_DEACTIVATED', timestamp };
         return state;
