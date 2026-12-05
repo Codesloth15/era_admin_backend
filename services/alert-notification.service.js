@@ -1,5 +1,6 @@
 import { CITY, PUSH_TOKENS, ALERT_NOTIFICATIONS } from '../config/data-paths.js';
 import { skipReason, tabukBarangay, activeResponderUids, responderTokens, alertMessage, isDeadTokenError, chunk } from './rules/alert-notification.rules.js';
+import { staffProfiles } from './rules/layout.rules.js';
 
 const ALREADY_CLAIMED = Symbol('already claimed');
 
@@ -40,8 +41,9 @@ function createAlertNotifications({ repository, push, boundaries, now }) {
   const deliver = async (incidentId, incident) => {
     const barangay = tabukBarangay(incident.location, boundaries);
     if (!barangay) return { status: 'OUTSIDE_TABUK' };
-    const [users, tokenStore] = await Promise.all([repository.read(`${CITY}/users`), repository.read(PUSH_TOKENS)]);
-    const recipients = responderTokens(activeResponderUids(users), tokenStore);
+    // Responders are kept in their agency's branch (agency/{agencyId}/responders).
+    const [agencies, tokenStore] = await Promise.all([repository.read(`${CITY}/agency`), repository.read(PUSH_TOKENS)]);
+    const recipients = responderTokens(activeResponderUids(staffProfiles({ agency: agencies })), tokenStore);
     const area = { barangay: barangay.name, barangayCode: barangay.pcode };
     if (!recipients.length) return { status: 'NO_RECIPIENTS', ...area, recipients: 0 };
 
