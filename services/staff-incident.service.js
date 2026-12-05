@@ -1,6 +1,7 @@
 import { CITY, INCIDENTS } from '../config/data-paths.js';
 import { applyCommandCenterClosure, applyCommandCenterCommand, fail, key } from './rules/agency.rules.js';
 import { roadRoutingCandidates, routeIncident, staffIncidentInput } from './rules/incident.rules.js';
+import { FINISHED_INCIDENT_STATUSES, incidentSummary, profileOf, transactCity } from './rules/layout.rules.js';
 
 const COMMAND_ROLES = ['SYSTEM_ADMIN', 'COMMAND_ADMIN'];
 // The active agencies that incidents can be routed to, with their emergency types and station points.
@@ -25,7 +26,7 @@ const routingAgencies = city => Object.entries(city.agency || {})
   });
 const routingTable = city => city.system_config?.dispatch?.routing;
 
-// Staff create emergencies from the Emergency Monitor map. The incident is written to
+// Staff create emergencies from the Emergency Monitor map. The incident is written to the city's
 // incidents/ in the same shape as citizen reports, so every screen picks it up.
 function createStaffIncidents({ repo, roadRouting, id, now }) {
   // Driving times from the incident to each candidate station, keyed `${agencyId}/${stationId}`. Read before the
@@ -53,10 +54,9 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
       const details = staffIncidentInput(input, timestamp);
       const travelSeconds = await roadTravelSeconds(details.type, details);
       const incidentId = id(); const eventId = id(); const auditId = id();
-      await repo.transact('/', state => {
-        state ||= {};
-        const city = state.server?.['City of Tabuk'] || {};
-        const user = city.users?.[uid] ?? state.users?.[uid];
+      await transactCity(repo, state => {
+        const city = state;
+        const user = profileOf(state, uid);
         const command = user?.active === true && COMMAND_ROLES.includes(user.role);
         const agencyAdmin = user?.active === true && user.role === 'AGENCY_ADMIN' && user.authProvisioned === true
           && Boolean(user.agencyId) && city.agency?.[user.agencyId]?.profile?.active === true;
@@ -104,10 +104,8 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
         state.incident_events[incidentId] = { [eventId]: {
           type: 'INCIDENT_CREATED', agencyId: agencyAdmin ? user.agencyId : null, agencyName, actorId: uid, timestamp, isSimulation: false,
         } };
-        state.server ||= {}; state.server['City of Tabuk'] ||= {};
-        const center = state.server['City of Tabuk'].command_center ||= {};
-        center.audit_logs ||= {};
-        center.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: incidentId, agencyId: agencyAdmin ? user.agencyId : null, action: 'INCIDENT_CREATED_BY_STAFF', timestamp };
+        state.audit_logs ||= {};
+        state.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: incidentId, agencyId: agencyAdmin ? user.agencyId : null, action: 'INCIDENT_CREATED_BY_STAFF', timestamp };
         return state;
       });
       return { id: incidentId, message: 'Emergency created. It now appears on the map and in the alert list.' };
@@ -119,11 +117,11 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
       const pending = await repo.read(`${INCIDENTS}/${incidentId}`);
       const travelSeconds = pending?.needsOperatorVerification === true ? await roadTravelSeconds(pending.type, pending.location) : {};
       const auditId = id(); const timestamp = now();
-      await repo.transact('/', state => {
-        const city = state?.server?.['City of Tabuk'] || {};
-        const user = city.users?.[uid] ?? state?.users?.[uid];
+      await transactCity(repo, state => {
+        const city = state;
+        const user = profileOf(state, uid);
         if (!(user?.active === true && COMMAND_ROLES.includes(user.role))) fail('Command Center access is required.', 403);
-        const incident = state?.incidents?.[incidentId];
+        const incident = state.incidents?.[incidentId];
         if (!incident) fail('Incident no longer exists.', 404);
         if (incident.needsOperatorVerification !== true) fail('This report has already been verified.', 409);
         const routed = routeIncident(incident.type, incident.location, routingAgencies(city), routingTable(city), travelSeconds);
@@ -132,25 +130,33 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
           recommendedAgencies: routed.recommendedAgencies, recommendedStations: routed.recommendedStations, routingMethod: routed.routingMethod,
           needsOperatorVerification: false, verifiedBy: uid, verifiedAt: timestamp, updatedAt: timestamp, version: (incident.version || 1) + 1,
         });
-        state.server ||= {}; state.server['City of Tabuk'] ||= {};
-        const center = state.server['City of Tabuk'].command_center ||= {};
-        center.audit_logs ||= {};
-        center.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: incidentId, agencyId: null, action: 'INCIDENT_VERIFIED', timestamp };
+        state.audit_logs ||= {};
+        state.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: incidentId, agencyId: null, action: 'INCIDENT_VERIFIED', timestamp };
         return state;
       });
       return { message: 'Report verified and routed.' };
+    },
+    // A report the citizen app saved straight to incidents/: list it in active_incidents and in the reporter's
+    // citizen_incidents right away (every backend write rebuilds both lists as well).
+    async indexNewIncident(incidentId, incident) {
+      incidentId = key(incidentId, 'incident ID');
+      if (!incident || typeof incident !== 'object' || FINISHED_INCIDENT_STATUSES.includes(incident.status)) return;
+      await repo.transact(`${CITY}/active_incidents/${incidentId}`, current => current ?? incidentSummary({}, incidentId, incident));
+      if (typeof incident.reporterId === 'string' && incident.reporterId && !/[.#$[\]/]/.test(incident.reporterId)) {
+        await repo.transact(`${CITY}/citizen_incidents/${incident.reporterId}/${incidentId}`, () => true);
+      }
     },
     // Command Center: acknowledge, dispatch a team (input: { teamId, expectedVersion }) or change the priority
     // (input: { priority, expectedVersion }).
     async commandCenterCommand(uid, incidentId, action, input = {}) {
       const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id() }; const timestamp = now();
-      await repo.transact('/', state => applyCommandCenterCommand(state || {}, uid, { ...input, action, incidentId }, ids, timestamp));
+      await transactCity(repo, state => applyCommandCenterCommand(state, uid, { ...input, action, incidentId }, ids, timestamp));
       return { message: action === 'dispatch' ? 'Team dispatched.' : action === 'priority' ? 'Priority changed.' : 'Incident acknowledged.' };
     },
     // Command Center: resolve, cancel or close an incident (input: { status, expectedVersion }).
     async closeIncident(uid, incidentId, input) {
       const ids = { eventId: id(), auditId: id() }; const timestamp = now();
-      await repo.transact('/', state => applyCommandCenterClosure(state || {}, uid, { ...input, incidentId }, ids, timestamp));
+      await transactCity(repo, state => applyCommandCenterClosure(state, uid, { ...input, incidentId }, ids, timestamp));
       const status = input?.status;
       return { message: status === 'CLOSED' ? 'Incident closed.' : status === 'CANCELLED' ? 'Incident cancelled.' : 'Incident resolved.' };
     },

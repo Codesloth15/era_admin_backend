@@ -1,7 +1,9 @@
+import { DATA_REVISION } from '../config/data-paths.js';
+
 // Every committed write moves this number. Agency pages check it and refetch only when it changes.
 async function bumpRevision(db) {
   try {
-    await db.ref('data_revision').transaction(value => (Number(value) || 0) + 1, undefined, false);
+    await db.ref(DATA_REVISION).transaction(value => (Number(value) || 0) + 1, undefined, false);
   } catch (error) {
     console.error('Data revision was not updated.', error);
   }

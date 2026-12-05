@@ -1,6 +1,7 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, key, agencyInvolvedInIncident, applyAgencyCommand, othersStillResponding } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
+import { allResponseReports, findTeam, profileOf, transactCity } from './rules/layout.rules.js';
 
 // Structured answers for road-crash style reporting. Empty means not recorded; older reports have none.
 const VEHICLE_TYPES = ['MOTORCYCLE', 'CAR', 'TRICYCLE', 'TRUCK', 'BUS', 'OTHER'];
@@ -16,20 +17,20 @@ function enumValue(value, allowed, label) {
 // Philippine time is UTC+8; summaries group by Philippine month and hour.
 const PH_OFFSET_MS = 8 * 60 * 60 * 1000;
 
+// Reports are kept in their agency's branch: agency/{agencyId}/response_reports. `state` is the city branch.
 function createResponseReports({ repo, id, now }) {
-  const cityOf = state => state.server?.['City of Tabuk'] || {};
   const operator = (state, uid) => {
-    const city = cityOf(state);
-    const user = city.users?.[uid] ?? state.users?.[uid];
+    const user = profileOf(state, uid);
     if (user?.active !== true || !['RESPONDER', 'AGENCY_ADMIN', 'COMMAND_ADMIN', 'SYSTEM_ADMIN'].includes(user.role)) fail('Active ERA staff account required.', 403);
     if (['RESPONDER', 'AGENCY_ADMIN'].includes(user.role)
-      && (!user.agencyId || city.agency?.[user.agencyId]?.profile?.active !== true
+      && (!user.agencyId || state.agency?.[user.agencyId]?.profile?.active !== true
         || (user.role === 'AGENCY_ADMIN' && user.authProvisioned !== true))) fail('Active agency membership required.', 403);
     return user;
   };
-  const assignmentsOf = state => ({ ...state.dispatch_assignments, ...cityOf(state).command_center?.dispatch_assignments });
-  const reportsOf = state => cityOf(state).command_center?.response_reports || {};
-  const incidentsOf = state => ({ ...state.incidents, ...cityOf(state).command_center?.incidents });
+  const assignmentsOf = state => state.dispatch_assignments || {};
+  const reportsOf = state => allResponseReports(state);
+  const incidentsOf = state => state.incidents || {};
+  const agencyReports = (state, agencyId) => state.agency?.[agencyId]?.response_reports || {};
   const agencyIncident = (state, user, incidentId, incident) => agencyInvolvedInIncident(state, user.agencyId, incidentId, incident, assignmentsOf(state));
   const text = (value, label, required = true) => {
     if (typeof value !== 'string' || value.length > 2000 || (required && !value.trim())) fail(`Invalid ${label}.`);
@@ -105,7 +106,7 @@ function createResponseReports({ repo, id, now }) {
   };
   return {
     async responseReportData(uid) {
-      const state = await repo.read('/') || {}; const user = operator(state, uid); const city = cityOf(state);
+      const state = await repo.read(CITY) || {}; const user = operator(state, uid);
       const responder = user.role === 'RESPONDER';
       const scoped = ['RESPONDER', 'AGENCY_ADMIN'].includes(user.role);
       const assignments = Object.fromEntries(Object.entries(assignmentsOf(state)).filter(([, item]) => item && item.isSimulation !== true
@@ -115,27 +116,23 @@ function createResponseReports({ repo, id, now }) {
       const incidents = Object.fromEntries(Object.entries(incidentsOf(state)).filter(([incidentId, item]) => item && item.isSimulation !== true
         && (user.role === 'AGENCY_ADMIN' ? agencyIncident(state, user, incidentId, item) : incidentIds.has(incidentId)))
         .map(([incidentId, item]) => [incidentId, { type: item.type || item.emergencyType || '', createdAt: item.createdAt || null, location: item.location?.address || item.locationName || '', description: item.description || '', reporterName: item.reporterName || '' }]));
-      const reports = Object.fromEntries(Object.entries(city.command_center?.response_reports || {}).filter(([, report]) => report
+      const reports = Object.fromEntries(Object.entries(reportsOf(state)).filter(([, report]) => report
         && (!scoped || report.agencyId === user.agencyId) && (!responder || report.submittedBy === uid)));
-      const teams = { ...state.teams };
-      for (const [agencyId, agency] of Object.entries(city.agency || {})) for (const [teamId, team] of Object.entries(agency.teams || {})) {
-        if (team && typeof team === 'object') teams[teamId] = { ...team, agencyId };
-      }
       const options = Object.fromEntries(Object.entries(assignments).filter(([, item]) => incidents[item.incidentId]).map(([assignmentId, item]) => {
-        const team = teams[item.teamId] || {};
-        const agency = city.agency?.[item.agencyId]; const stationId = team.stationId || item.stationId;
-        const station = agency?.stations?.[stationId] || city.stations?.[stationId] || state.stations?.[stationId];
+        const team = findTeam(state, item.teamId)?.team || {};
+        const agency = state.agency?.[item.agencyId]; const stationId = team.stationId || item.stationId;
+        const station = agency?.stations?.[stationId];
         return [assignmentId, { incidentId: item.incidentId, agencyName: agency?.profile?.name || item.agencyId, teamName: team.name || item.teamId,
           stationName: station?.name || stationId || '', assignedAt: item.assignedAt || null, arrivedAt: item.arrivedAt || null, completedAt: item.completedAt || null }];
       }));
-      const agency = city.agency?.[user.agencyId];
-      const station = agency?.stations?.[user.stationId] || city.stations?.[user.stationId] || state.stations?.[user.stationId];
+      const agency = state.agency?.[user.agencyId];
+      const station = agency?.stations?.[user.stationId];
       return { reports, assignments: options, incidents, agencyName: agency?.profile?.name || user.agencyId || '', stationName: station?.name || user.stationId || '' };
     },
     // Summary for meetings: one month and one incident type, from the reports this user can already see.
     // Agency administrators see their agency's reports; Command Center and System Administrators see all.
     async responseSummary(uid, input = {}) {
-      const state = await repo.read('/') || {};
+      const state = await repo.read(CITY) || {};
       const user = operator(state, uid);
       if (!['AGENCY_ADMIN', 'COMMAND_ADMIN', 'SYSTEM_ADMIN'].includes(user.role)) fail('Administrator access is required for summaries.', 403);
       const month = typeof input.month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(input.month) ? input.month : fail('Choose a month (YYYY-MM).');
@@ -201,11 +198,12 @@ function createResponseReports({ repo, id, now }) {
     async submitResponseReport(uid, input) {
       const details = clean(input); const assignmentId = input.assignmentId ? key(input.assignmentId, 'assignment') : null; const reportId = input.reportId ? key(input.reportId, 'report') : id(); const timestamp = now();
       let agencyCreated = false;
-      await repo.transact('/', state => {
-        const user = operator(state, uid); const city = cityOf(state);
+      await transactCity(repo, state => {
+        const user = operator(state, uid);
         agencyCreated = user.role === 'AGENCY_ADMIN';
         if (!agencyCreated && user.role !== 'RESPONDER') fail('Only responders or agency administrators can create reports.', 403);
-        const previous = city.command_center?.response_reports?.[reportId];
+        const agency = state.agency[user.agencyId];
+        const previous = agency.response_reports?.[reportId];
         if (agencyCreated && input.reportId) fail('Agency-created reports cannot replace submitted reports.', 403);
         if (input.reportId && (!previous || previous.submittedBy !== uid || previous.agencyId !== user.agencyId || previous.status !== 'RETURNED' || previous.assignmentId !== assignmentId)) fail('Only your returned report can be resubmitted.', 403);
         if (details.schemaVersion === 2) {
@@ -223,9 +221,9 @@ function createResponseReports({ repo, id, now }) {
           if (details.SCENE_LATITUDE === undefined && Number.isFinite(pin?.latitude) && Number.isFinite(pin?.longitude)) {
             details.SCENE_LATITUDE = Math.round(pin.latitude * 1e6) / 1e6; details.SCENE_LONGITUDE = Math.round(pin.longitude * 1e6) / 1e6;
           }
-          city.command_center ||= {}; city.command_center.response_reports ||= {};
-          city.command_center.response_reports[reportId] = { ...details, emergencyType, assignmentId, incidentId, agencyId: user.agencyId,
-            agencyName: city.agency[user.agencyId].profile.name || user.agencyId,
+          agency.response_reports ||= {};
+          agency.response_reports[reportId] = { ...details, emergencyType, assignmentId, incidentId, agencyId: user.agencyId,
+            agencyName: agency.profile.name || user.agencyId,
             submittedBy: uid, submittedByName: user.displayName || uid, submittedAt: timestamp,
             status: agencyCreated ? 'APPROVED' : 'PENDING_REVIEW', creationSource: agencyCreated ? 'AGENCY_MANUAL' : 'RESPONDER', approvalRequired: !agencyCreated,
             revision: (previous?.revision || 0) + 1, previousReviews: previous ? [...(previous.previousReviews || []), { status: previous.status, reviewRemarks: previous.reviewRemarks || '', reviewedBy: previous.reviewedBy, reviewedAt: previous.reviewedAt }] : [] };
@@ -245,10 +243,9 @@ function createResponseReports({ repo, id, now }) {
             location: { address: text(input.incidentLocation, 'incident location') }, description: text(input.descriptionCause, 'description / cause') };
         }
         const teamName = manualTeam ? text(input.teamName, 'responding team') : null;
-        const agency = city.agency[user.agencyId];
-        const team = assignment ? agency.teams?.[assignment.teamId] || state.teams?.[assignment.teamId] : null;
+        const team = assignment ? agency.teams?.[assignment.teamId] || findTeam(state, assignment.teamId)?.team : null;
         const stationId = team?.stationId || assignment?.stationId || user.stationId;
-        const station = agency.stations?.[stationId] || city.stations?.[stationId] || state.stations?.[stationId];
+        const station = agency.stations?.[stationId];
         const report = { ...details, incidentId, assignmentId, agencyId: user.agencyId,
           agencyName: agency.profile.name || user.agencyId, teamId: assignment?.teamId || null, teamName: manualTeam ? teamName : team?.name || assignment.teamId,
           stationId: stationId || null, stationName: station?.name || stationId || '', emergencyType: incident.type || incident.emergencyType || '',
@@ -256,8 +253,8 @@ function createResponseReports({ repo, id, now }) {
           submittedBy: uid, submittedByName: user.displayName || uid, submittedAt: timestamp, status: agencyCreated ? 'APPROVED' : 'PENDING_REVIEW',
           creationSource: agencyCreated ? 'AGENCY_MANUAL' : 'RESPONDER', approvalRequired: !agencyCreated,
           revision: (previous?.revision || 0) + 1, previousReviews: previous ? [...(previous.previousReviews || []), { status: previous.status, reviewRemarks: previous.reviewRemarks || '', reviewedBy: previous.reviewedBy, reviewedAt: previous.reviewedAt }] : [] };
-        city.command_center ||= {}; city.command_center.response_reports ||= {};
-        city.command_center.response_reports[reportId] = report;
+        agency.response_reports ||= {};
+        agency.response_reports[reportId] = report;
         return state;
       });
       return { id: reportId, message: agencyCreated ? 'Agency report saved as approved. No review is required.' : 'Report submitted for agency review.' };
@@ -267,8 +264,8 @@ function createResponseReports({ repo, id, now }) {
       if (!['APPROVED', 'RETURNED'].includes(input.status)) fail('Choose approve or return for correction.');
       const reviewRemarks = text(input.reviewRemarks ?? '', 'review remarks', input.status === 'RETURNED');
       const timestamp = now();
-      await repo.transact('/', state => {
-        const user = operator(state, uid); const report = cityOf(state).command_center?.response_reports?.[reportId];
+      await transactCity(repo, state => {
+        const user = operator(state, uid); const report = agencyReports(state, user.agencyId)[reportId];
         if (user.role !== 'AGENCY_ADMIN' || !report || report.agencyId !== user.agencyId) fail('Only this report’s agency administrator can review it.', 403);
         if (report.status !== 'PENDING_REVIEW') fail('This report has already been reviewed.', 409);
         if (report.submittedBy === uid) fail('A report cannot be self-approved.', 403);
@@ -282,10 +279,9 @@ function createResponseReports({ repo, id, now }) {
       assignmentId = key(assignmentId, 'assignment');
       const timestamp = now();
       let alreadyAcknowledged = false;
-      await repo.transact('/', state => {
+      await transactCity(repo, state => {
         const user = operator(state, uid);
-        const location = state.dispatch_assignments?.[assignmentId] ? state.dispatch_assignments : cityOf(state).command_center?.dispatch_assignments;
-        const assignment = location?.[assignmentId];
+        const assignment = state.dispatch_assignments?.[assignmentId];
         if (user.role !== 'RESPONDER' || !user.teamId || !assignment || assignment.agencyId !== user.agencyId || assignment.teamId !== user.teamId) fail('Only a responder on the assigned team can acknowledge this assignment.', 403);
         if (assignment.status === 'ACKNOWLEDGED') { alreadyAcknowledged = true; return state; }
         if (assignment.status !== 'PENDING_ACKNOWLEDGMENT') fail('This assignment can no longer be acknowledged.', 409);
@@ -311,7 +307,7 @@ function createResponseReports({ repo, id, now }) {
       const timestamp = now();
       const ids = { eventId: id(), auditId: id() };
       let partOnly = false;
-      await repo.transact('/', state => {
+      await transactCity(repo, state => {
         const user = operator(state, uid);
         const assignment = state.dispatch_assignments?.[assignmentId];
         if (user.role !== 'RESPONDER' || !user.teamId || !assignment || assignment.agencyId !== user.agencyId || assignment.teamId !== user.teamId) fail('Only a responder on the assigned team can resolve this incident.', 403);
@@ -326,16 +322,15 @@ function createResponseReports({ repo, id, now }) {
     assignmentId = key(assignmentId, 'assignment');
     const timestamp = now();
     let repeated = false;
-    await repo.transact('/', state => {
+    await transactCity(repo, state => {
       const user = operator(state, uid);
-      const location = state.dispatch_assignments?.[assignmentId] ? state.dispatch_assignments : cityOf(state).command_center?.dispatch_assignments;
-      const assignment = location?.[assignmentId];
+      const assignment = state.dispatch_assignments?.[assignmentId];
       if (user.role !== 'RESPONDER' || !user.teamId || !assignment || assignment.agencyId !== user.agencyId || assignment.teamId !== user.teamId) fail('Only a responder on the assigned team can update this assignment.', 403);
       if (assignment.status === step.to) { repeated = true; return state; }
       if (assignment.status !== step.from) fail(step.refused, 409);
       Object.assign(assignment, { status: step.to, [step.timeField]: timestamp, [step.byField]: uid });
       // The team follows its assignment, but a team already released or made unavailable is left alone.
-      const team = state.teams?.[assignment.teamId];
+      const team = findTeam(state, assignment.teamId)?.team;
       if (team && ['DISPATCHED', 'EN_ROUTE', 'ON_SCENE'].includes(team.status)) Object.assign(team, { status: step.to, updatedAt: timestamp });
       return state;
     });

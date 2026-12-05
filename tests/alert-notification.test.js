@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createAlertNotifications } from '../services/alert-notification.service.js';
 import { skipReason, tabukBarangay, alertMessage, MAX_ALERT_AGE_MS } from '../services/rules/alert-notification.rules.js';
 import { CITY, PUSH_TOKENS, ALERT_NOTIFICATIONS } from '../config/data-paths.js';
+import { putProfile } from '../services/rules/layout.rules.js';
 
 const boundaries = JSON.parse(fs.readFileSync(new URL('../config/tabuk-barangays.json', import.meta.url), 'utf8'));
 const NOW = 1_800_000_000_000;
@@ -20,7 +21,10 @@ function setup({ users = {}, tokens = {}, send } = {}) {
     const parent = parts.reduce((node, part) => (node[part] ||= {}), data);
     if (value === null) delete parent[last]; else parent[last] = value;
   };
-  set(`${CITY}/users`, users);
+  // Each account is stored in its role's branch (agency responders, admins, citizens).
+  const city = {};
+  for (const [uid, user] of Object.entries(users)) putProfile(city, uid, user.role === 'RESPONDER' ? { agencyId: 'BFP', ...user } : user);
+  set(CITY, city);
   set(PUSH_TOKENS, tokens);
   const repository = {
     async read(path) { return structuredClone(get(path)); },
