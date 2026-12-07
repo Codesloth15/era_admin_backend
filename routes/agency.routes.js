@@ -27,8 +27,11 @@ export function createAgencyRouter(service) {
   router.post('/account-station', controller.setAdminStation);
   router.post('/account-photo', controller.setAccountPhoto);
   router.post('/account-photo/delete', controller.removeAccountPhoto);
-  router.post('/barangay-logo', controller.setBarangayLogo);
-  router.post('/barangay-logo/delete', controller.removeBarangayLogo);
+  // Agency logo (also the agency admins' profile picture). /barangay-logo is the older name, kept for open pages.
+  router.post('/agency-logo', controller.setAgencyLogo);
+  router.post('/agency-logo/delete', controller.removeAgencyLogo);
+  router.post('/barangay-logo', controller.setAgencyLogo);
+  router.post('/barangay-logo/delete', controller.removeAgencyLogo);
   router.use('/owner', createOwnerRouter(service));
   router.post('/:code/admins', controller.createAgencyAdmin);
   router.get('/dispatch-data', controller.agencyDispatchData);

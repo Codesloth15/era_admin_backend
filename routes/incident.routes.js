@@ -10,6 +10,7 @@ export function createIncidentRouter(service) {
   router.post('/:id/close', controller.closeIncident);
   router.post('/:id/acknowledge', controller.acknowledgeIncident);
   router.post('/:id/dispatch', controller.dispatchTeam);
+  router.post('/:id/dispatch-responder', controller.dispatchResponder);
   router.post('/:id/priority', controller.changePriority);
   return router;
 }
