@@ -1,12 +1,14 @@
 import { CITY, INCIDENTS } from '../config/data-paths.js';
-import { applyCommandCenterClosure, applyCommandCenterCommand, fail, key } from './rules/agency.rules.js';
+import { applyCommandCenterClosure, applyCommandCenterCommand, fail, isBarangayUnit, key } from './rules/agency.rules.js';
 import { roadRoutingCandidates, routeIncident, staffIncidentInput } from './rules/incident.rules.js';
 import { FINISHED_INCIDENT_STATUSES, incidentSummary, profileOf, transactCity } from './rules/layout.rules.js';
 
 const COMMAND_ROLES = ['SYSTEM_ADMIN', 'COMMAND_ADMIN'];
 // The active agencies that incidents can be routed to, with their emergency types and station points.
-// A station has an available team when one of the agency's active teams there is AVAILABLE.
+// A station has an available team when one of the agency's active teams there is AVAILABLE. Barangay units are
+// never routed to.
 const routingAgencies = city => Object.entries(city.agency || {})
+  .filter(([, agency]) => !isBarangayUnit(agency))
   .map(([agencyId, agency]) => {
     const teams = Object.values(agency?.teams || {}).filter(team => team?.active === true && team.status === 'AVAILABLE');
     return {

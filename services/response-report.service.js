@@ -1,5 +1,5 @@
 import { CITY } from '../config/data-paths.js';
-import { fail, key, agencyInvolvedInIncident, applyAgencyCommand, othersStillResponding } from './rules/agency.rules.js';
+import { fail, key, agencyInvolvedInIncident, applyAgencyCommand, isBarangayUnit, othersStillResponding } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
 import { allResponseReports, findTeam, profileOf, transactCity } from './rules/layout.rules.js';
 
@@ -203,6 +203,7 @@ function createResponseReports({ repo, id, now }) {
         agencyCreated = user.role === 'AGENCY_ADMIN';
         if (!agencyCreated && user.role !== 'RESPONDER') fail('Only responders or agency administrators can create reports.', 403);
         const agency = state.agency[user.agencyId];
+        if (isBarangayUnit(agency)) fail('Barangay units do not file response reports.', 403);
         const previous = agency.response_reports?.[reportId];
         if (agencyCreated && input.reportId) fail('Agency-created reports cannot replace submitted reports.', 403);
         if (input.reportId && (!previous || previous.submittedBy !== uid || previous.agencyId !== user.agencyId || previous.status !== 'RETURNED' || previous.assignmentId !== assignmentId)) fail('Only your returned report can be resubmitted.', 403);

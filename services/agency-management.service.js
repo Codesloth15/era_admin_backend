@@ -1,7 +1,9 @@
 import { CITY, DATA_REVISION } from '../config/data-paths.js';
-import { fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, agencyTypes } from './rules/agency.rules.js';
+import { fail, str, key, code, email, hotline, stationInput, responderInput, responderProfileInput, agencyTypes, isBarangayUnit } from './rules/agency.rules.js';
 import { requireAgencyDispatch, applyAgencyCommand, othersStillResponding, syncPublicHotlines, retiredRoleTargets, stationMapRecords, vehicleInput, teamSetupInput, CLOSED_ASSIGNMENT_STATUSES } from './rules/agency.rules.js';
 import { INCIDENT_TYPES, normalizeIncidentType } from './rules/incident.rules.js';
+import { barangayFeature, insideBarangay } from './rules/alert-notification.rules.js';
+import { imageInput } from './rules/advisory.rules.js';
 import { allProfiles, agencyPeople, findTeam, profileOf, profilePath, putProfile, teamVehicleType, transactCity } from './rules/layout.rules.js';
 
 // The emergencies an agency responds to. At least one is required, so incidents can be routed to it.
@@ -82,7 +84,47 @@ function createPatrolUnit(state, uid, input, teamId, timestamp) {
 }
 
 function createAgencyManagement(context) {
-  const { repo, auth, id, now, permit, actor, mutate, pending } = context;
+  const { repo, auth, files, id, now, boundaries, permit, actor, mutate, pending } = context;
+  const removeFile = async path => { if (path && files) { try { await files.remove(path); } catch { /* an orphaned file is harmless */ } } };
+  // Profile photos: any active administrator account, for itself only.
+  const photoAccount = async uid => {
+    const operator = await actor(uid);
+    if (!['AGENCY_ADMIN', 'COMMAND_ADMIN', 'SYSTEM_ADMIN'].includes(operator?.role)) fail('Administrator account required.', 403);
+    return operator;
+  };
+  // Saves (or clears, with null) the account's photo and returns the previous file path.
+  const saveAccountPhoto = async (uid, action, photo) => {
+    const operator = await photoAccount(uid);
+    const role = operator.role;
+    let previousPath = null;
+    await mutate(uid, role === 'AGENCY_ADMIN' ? operator.agencyId : null, false, action, uid, state => {
+      const user = profileOf(state, uid);
+      if (!user || user.role !== role) fail('Administrator account required.', 403);
+      previousPath = user.photo?.path || null;
+      user.photo = photo;
+    }, role === 'COMMAND_ADMIN');
+    return previousPath;
+  };
+  // Barangay logos: the unit's own administrators only. Returns the unit's agency ID.
+  const barangayLogoUnit = async uid => {
+    const operator = await actor(uid);
+    if (operator?.role !== 'AGENCY_ADMIN') fail('Only barangay administrators can change the barangay logo.', 403);
+    const unit = { profile: await repo.read(`${CITY}/agency/${key(operator.agencyId, 'agency')}/profile`) };
+    if (!isBarangayUnit(unit)) fail('Only barangay administrators can change the barangay logo.', 403);
+    return operator.agencyId;
+  };
+  // Saves (or clears, with null) the unit's logo and returns the previous file path.
+  const saveBarangayLogo = async (uid, action, logo) => {
+    const agencyId = await barangayLogoUnit(uid);
+    let previousPath = null;
+    await mutate(uid, agencyId, false, action, null, state => {
+      const profile = state.agency?.[agencyId]?.profile;
+      if (!isBarangayUnit(state.agency?.[agencyId])) fail('Only barangay administrators can change the barangay logo.', 403);
+      previousPath = profile.logo?.path || null;
+      profile.logo = logo;
+    });
+    return previousPath;
+  };
   // The parts of the city needed to check that an email is not used yet: every profile and the invitations.
   const readPeople = async () => {
     const [agency, admins, citizens, invitations] = await Promise.all([repo.read(`${CITY}/agency`), repo.read(`${CITY}/command_center/admins`),
@@ -90,6 +132,31 @@ function createAgencyManagement(context) {
     return { agency: agency || {}, command_center: { admins: admins || {} }, citizens: citizens || {}, agency_invitations: invitations || {} };
   };
   const emailTaken = (state, value) => Object.values(allProfiles(state)).some(user => user.email?.toLowerCase() === value);
+  // A barangay unit (agency type BARANGAY) for one Tabuk barangay, chosen by its PSGC code. One unit per barangay. It
+  // responds to no emergencies, so routing never recommends it. No station is created: its admins click the map to
+  // place the "Barangay hall" themselves. Contact details may be added later by its admins.
+  async function createBarangayUnit(uid, input) {
+    const barangayCode = str(input.barangayCode, 'barangay');
+    const feature = barangayFeature(barangayCode, boundaries);
+    if (!feature) fail('Choose a barangay of the City of Tabuk.');
+    const barangayName = feature.properties.name;
+    const agencyId = code(input.code || `BRGY_${barangayName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`.slice(0, 32));
+    const agencyHotline = hotline(input.hotline);
+    const contactNumber = str(input.contactNumber ?? '', 'contact number', false);
+    const address = str(input.address || `Barangay ${barangayName}, City of Tabuk`, 'office address');
+    const timestamp = now();
+    const profile = { name: input.name ? str(input.name, 'barangay unit name') : `Barangay ${barangayName}`, code: agencyId, type: 'BARANGAY', types: ['BARANGAY'],
+      emergencyTypes: [], barangayCode, barangayName, description: str(input.description || '', 'description', false),
+      contactEmail: input.contactEmail ? email(input.contactEmail) : '', contactNumber, address,
+      ...(agencyHotline ? { hotline: agencyHotline } : {}), active: input.active !== false, createdAt: timestamp, createdBy: uid };
+    await mutate(uid, agencyId, true, 'BARANGAY_UNIT_CREATED', null, state => {
+      state.agency ||= {};
+      if (state.agency[agencyId]) fail('Agency ID already exists.', 409);
+      if (Object.values(state.agency).some(agency => isBarangayUnit(agency) && agency.profile.barangayCode === barangayCode)) fail(`Barangay ${barangayName} already has a unit.`, 409);
+      state.agency[agencyId] = { profile };
+    });
+    return { id: agencyId, message: 'Barangay unit created. You may now invite its administrator.' };
+  }
   // Team and vehicle changes check active assignments, so they run on the whole city branch.
   async function agencyTransact(uid, agencyId, action, resourceId, change) {
     const auditId = id(); const timestamp = now();
@@ -129,7 +196,18 @@ function createAgencyManagement(context) {
       const agencies = await repo.read(`${CITY}/agency`) || {};
       return { data: Object.fromEntries(Object.entries(agencies).filter(([, agency]) => agency?.profile).map(([agencyId, { profile }]) => [agencyId, {
         id: agencyId, name: profile.name || agencyId, type: profile.type || '', types: profile.types || (profile.type ? [profile.type] : []), emergencyTypes: profile.emergencyTypes || [], active: profile.active === true, hotline: profile.hotline || '',
+        ...(profile.barangayCode ? { barangayCode: profile.barangayCode } : {}),
+        ...(profile.logo?.url ? { logoUrl: profile.logo.url } : {}),
       }])) };
+    },
+    // The City of Tabuk barangays (name and PSGC code, by name) for the "Create barangay unit" form, each with the
+    // agency ID of its unit when it already has one. System Administrators only.
+    async barangayList(uid) {
+      permit(await actor(uid), null, true);
+      const agencies = await repo.read(`${CITY}/agency`) || {};
+      const units = Object.fromEntries(Object.entries(agencies).filter(([, agency]) => isBarangayUnit(agency)).map(([agencyId, agency]) => [agency.profile.barangayCode, agencyId]));
+      return { data: (boundaries?.features || []).map(({ properties }) => ({ pcode: properties.pcode, name: properties.name, unitId: units[properties.pcode] || null }))
+        .sort((a, b) => a.name.localeCompare(b.name)) };
     },
     // The agency's own administrator or a System Administrator. An empty hotline removes it.
     async updateAgencyHotline(uid, agencyId, input) {
@@ -141,6 +219,21 @@ function createAgencyManagement(context) {
         if (value) profile.hotline = value; else delete profile.hotline;
       });
       return { message: value ? 'Hotline saved.' : 'Hotline removed.' };
+    },
+    // The agency's own administrator or a System Administrator: contact number, contact email and office address.
+    // Name, code and type stay as the System Administrator created them.
+    async updateAgencyContact(uid, agencyId, input) {
+      agencyId = code(agencyId);
+      const contactNumber = str(input?.contactNumber ?? '', 'contact number', false);
+      if (contactNumber.length > 40) fail('Contact number must be 40 characters or fewer.');
+      const contactEmail = input?.contactEmail ? email(input.contactEmail) : '';
+      const address = str(input?.address, 'office address');
+      await mutate(uid, agencyId, false, 'AGENCY_CONTACT_UPDATED', null, state => {
+        const profile = state.agency?.[agencyId]?.profile;
+        if (!profile) fail('Agency not found.', 404);
+        Object.assign(profile, { contactNumber, contactEmail, address, updatedAt: now() });
+      });
+      return { message: 'Contact details saved.' };
     },
     async consolidateAccountRole(uid) {
       const original = await context.profile(uid);
@@ -227,6 +320,7 @@ function createAgencyManagement(context) {
       await mutate(uid, agencyId, true, 'AGENCY_EMERGENCIES_SAVED', null, state => {
         const agency = state.agency?.[agencyId];
         if (!agency?.profile) fail('Agency not found.', 404);
+        if (isBarangayUnit(agency)) fail('Barangay units do not respond to emergencies.');
         agency.profile.emergencyTypes = emergencies;
         agency.profile.updatedAt = now();
       });
@@ -283,6 +377,43 @@ function createAgencyManagement(context) {
       }, role === 'COMMAND_ADMIN');
       return { message: stationId ? 'Station saved.' : 'Station removed.' };
     },
+    // Every web admin account sets or removes its own profile photo. The new file is saved before the profile;
+    // if the profile save fails the new file is deleted, and after it succeeds the previous file is deleted.
+    async setAccountPhoto(uid, input) {
+      const image = imageInput(input);
+      await photoAccount(uid); // checked before anything is uploaded
+      if (!files) fail('Image storage is not configured.', 503);
+      const timestamp = now();
+      const path = `profile-photos/${key(uid, 'account')}/photo-${timestamp}.${image.ext}`;
+      const url = await files.save(path, image.buffer, image.contentType);
+      let previousPath;
+      try { previousPath = await saveAccountPhoto(uid, 'ACCOUNT_PHOTO_UPDATED', { url, path, contentType: image.contentType, updatedAt: timestamp }); }
+      catch (error) { await removeFile(path); throw error; }
+      if (previousPath !== path) await removeFile(previousPath);
+      return { photoUrl: url, message: 'Photo updated.' };
+    },
+    async removeAccountPhoto(uid) {
+      await removeFile(await saveAccountPhoto(uid, 'ACCOUNT_PHOTO_REMOVED', null));
+      return { message: 'Photo removed.' };
+    },
+    // A barangay unit's administrators set or remove its logo (shown on the hall card). Same file handling as photos.
+    async setBarangayLogo(uid, input) {
+      const image = imageInput(input);
+      const agencyId = await barangayLogoUnit(uid); // checked before anything is uploaded
+      if (!files) fail('Image storage is not configured.', 503);
+      const timestamp = now();
+      const path = `barangay-logos/${agencyId}/logo-${timestamp}.${image.ext}`;
+      const url = await files.save(path, image.buffer, image.contentType);
+      let previousPath;
+      try { previousPath = await saveBarangayLogo(uid, 'BARANGAY_LOGO_UPDATED', { url, path, contentType: image.contentType, updatedAt: timestamp }); }
+      catch (error) { await removeFile(path); throw error; }
+      if (previousPath !== path) await removeFile(previousPath);
+      return { logoUrl: url, message: 'Logo updated.' };
+    },
+    async removeBarangayLogo(uid) {
+      await removeFile(await saveBarangayLogo(uid, 'BARANGAY_LOGO_REMOVED', null));
+      return { message: 'Logo removed.' };
+    },
     // Only System Administrators create Command Center admins. The profile is saved in command_center/admins.
     async createCommandAdmin(uid, input) {
       permit(await actor(uid), null, true);
@@ -335,14 +466,36 @@ function createAgencyManagement(context) {
       // An agency administrator's profile is inside their agency's branch.
       const user = requireAgencyDispatch({ access_control: { [uid]: access }, agency: validAgencyId ? { [agencyId]: agency } : {} }, uid);
       const own = item => item.agencyId === user.agencyId;
+      // A barangay unit sees every incident, view only, like any agency. The response (assignments, units, their GPS)
+      // it sees only for the incidents whose GPS point is inside its barangay.
+      const area = isBarangayUnit(agency) ? barangayFeature(agency.profile.barangayCode, boundaries) : null;
       const filter = (items, predicate) => Object.fromEntries(Object.entries(items || {}).filter(([id, item]) => item && predicate(item, id)));
       const incidents = async () => filter(await read(`${CITY}/incidents`), () => true);
-      const teams = async () => Object.fromEntries(Object.entries(agency.teams || {}).filter(([, team]) => team && typeof team === 'object')
+      // The agency's own teams; a barangay unit also gets the other agencies' units responding inside its barangay.
+      const ownTeams = () => Object.fromEntries(Object.entries(agency.teams || {}).filter(([, team]) => team && typeof team === 'object')
         .map(([id, team]) => [id, { ...team, agencyId: user.agencyId, vehicleType: teamVehicleType(agency, team) }]));
+      const teams = async () => (barangay ? { ...(await responding()).units, ...ownTeams() } : ownTeams());
       const users = async () => Object.fromEntries(Object.entries(agencyPeople(agency)).map(([id, member]) => [id,
         // Shared pages need names and assignments, not private profile metadata.
         Object.fromEntries(['displayName', 'email', 'role', 'agencyId', 'stationId', 'teamId', 'active'].filter(field => member[field] !== undefined).map(field => [field, member[field]]))]));
-      const assignments = async () => filter(await read(`${CITY}/dispatch_assignments`), own);
+      // A barangay unit follows the response to the emergencies inside its barangay: the active assignments of every
+      // agency there, the dispatched units (named by their agency) and the live GPS of those units' responders.
+      const responding = async () => {
+        const [all, every, city] = await Promise.all([read(`${CITY}/dispatch_assignments`), incidents(), read(`${CITY}/agency`)]);
+        const visible = filter(every, item => insideBarangay(item.location, area));
+        const active = filter(all, item => Boolean(visible[item.incidentId]) && Boolean(item.status) && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status));
+        const units = {};
+        for (const item of Object.values(active)) {
+          const found = findTeam({ agency: city }, item.teamId);
+          if (!found) continue;
+          const owner = city?.[found.agencyId];
+          units[item.teamId] = { name: owner?.profile?.name || item.agencyName || 'Responding unit', agencyId: found.agencyId, vehicleType: teamVehicleType(owner, found.team),
+            active: true, status: found.team.status || 'DISPATCHED', ...(found.team.patrol ? { patrol: true, patrolUid: found.team.patrolUid } : {}), ...(found.team.isSimulation ? { isSimulation: true } : {}) };
+        }
+        return { active, units };
+      };
+      const barangay = isBarangayUnit(agency);
+      const assignments = async () => (barangay ? (await responding()).active : filter(await read(`${CITY}/dispatch_assignments`), own));
       const stations = async () => {
         // An agency administrator who deploys from a Command Center station gets that one station, attached to their agency.
         const commandStationId = user.stationSource === 'COMMAND_CENTER' && pathKey(user.stationId) ? user.stationId : null;
@@ -361,8 +514,21 @@ function createAgencyManagement(context) {
         // Live locations shared by staff from the web admin: only this agency's people.
         'server/City of Tabuk/shared_locations': async () => { const [points, staff] = await Promise.all([read(`${CITY}/shared_locations`), users()]); return filter(points, (_, id) => Boolean(staff[id])); },
         dispatch_assignments: assignments,
+        // Barangay units only: the units' live points, without names (one per responder, like responder_locations).
+        responding_locations: async () => {
+          if (!barangay) fail('Unsupported dispatch collection.', 403);
+          const [{ units }, points] = await Promise.all([responding(), read(`${CITY}/responder_locations`)]);
+          const patrols = new Map(Object.entries(units).filter(([, unit]) => unit.patrol).map(([teamId, unit]) => [unit.patrolUid, teamId]));
+          return Object.fromEntries(Object.entries(points || {}).flatMap(([responderUid, point]) => {
+            const teamId = units[point?.teamId] ? point.teamId : patrols.get(responderUid);
+            if (!teamId) return [];
+            return [[responderUid, Object.fromEntries(Object.entries({ ...point, teamId }).filter(([field]) =>
+              ['latitude', 'longitude', 'accuracyMeters', 'heading', 'speed', 'updatedAt', 'marker', 'teamId', 'agencyId', 'isSimulation'].includes(field)))]];
+          }));
+        },
         users,
         notification_jobs: async () => {
+          if (barangay) return {};
           const [jobs, ownTeams, ownAssignments] = await Promise.all([read(`${CITY}/notification_jobs`), teams(), assignments()]);
           return filter(jobs, job => job.targetType === 'TEAM' && Boolean(ownTeams[job.targetId]) && (!job.assignmentId || Boolean(ownAssignments[job.assignmentId])));
         },
@@ -497,10 +663,11 @@ function createAgencyManagement(context) {
       return { agencies, invitations };
     },
     async createAgency(uid, input) {
-      const agencyId = code(input.code);
       if (input.active !== undefined && typeof input.active !== 'boolean') fail('Agency status must be a boolean.');
-      const agencyHotline = hotline(input.hotline);
       const types = agencyTypes(input);
+      if (types[0] === 'BARANGAY') return createBarangayUnit(uid, input);
+      const agencyId = code(input.code);
+      const agencyHotline = hotline(input.hotline);
       const emergencies = emergencyTypes(input);
       const agency = { name: str(input.name, 'agency name'), code: agencyId, type: types[0], types, emergencyTypes: emergencies,
         description: str(input.description || '', 'description', false), contactEmail: email(input.contactEmail),
@@ -661,6 +828,10 @@ function createAgencyManagement(context) {
       await mutate(uid, agencyId, false, 'STATIONS_SAVED', null, state => {
         const agency = state.agency?.[agencyId];
         if (!agency?.profile?.active) fail('An active agency is required.');
+        // A barangay unit's stations (its hall) are placed by hand and must stay inside its own barangay.
+        if (isBarangayUnit(agency) && !insideBarangay(value, barangayFeature(agency.profile.barangayCode, boundaries))) {
+          fail(`Place the station inside Barangay ${agency.profile.barangayName || 'boundaries'}.`);
+        }
         agency.stations ||= {};
         // Preserve operational fields on existing stations.
         agency.stations[resourceId] = { ...agency.stations[resourceId], ...value, updatedAt: now() };

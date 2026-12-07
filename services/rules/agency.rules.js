@@ -190,7 +190,10 @@ function stationMapRecords(legacy = {}, shared = {}, agencies = {}, agencyScope 
     const latitude = coordinate(nested.latitude) ?? coordinate(station.latitude);
     const longitude = coordinate(nested.longitude) ?? coordinate(station.longitude);
     const isSimulation = station.isSimulation === true || station.isSimulated === true || nested.isSimulation === true || nested.isSimulated === true || nested.source === 'SIMULATION_ONLY';
-    return [id, { ...station, id, stationId: id, latitude, longitude, isSimulation,
+    // The owning agency's type (and a barangay unit's barangay), so the maps can draw its station as a barangay hall.
+    const agencyType = agencies?.[station.agencyId]?.profile?.type;
+    const barangayName = agencyType === 'BARANGAY' ? agencies?.[station.agencyId]?.profile?.barangayName : undefined;
+    return [id, { ...station, id, stationId: id, latitude, longitude, isSimulation, ...(agencyType ? { agencyType } : {}), ...(barangayName ? { barangayName } : {}),
       location: { ...nested, latitude, longitude, address: typeof station.location === 'string' ? station.location : nested.address || '', displayLabel: nested.displayLabel || station.name || id } }];
   }));
 }
@@ -245,6 +248,7 @@ function othersStillResponding(state, incidentId, user, responder = false) {
 // the web console; agencies and responders never close.
 function applyAgencyCommand(state, uid, input, ids, timestamp, responder = null) {
   const user = responder || requireAgencyDispatch(state, uid);
+  if (isBarangayUnit(state.agency?.[user.agencyId])) fail(BARANGAY_VIEW_ONLY, 403);
   if (input.action === 'close' && input.status === 'CLOSED') fail('Only the Command Center can close incidents.', 403);
   if (responder && (input.action !== 'close' || input.status !== 'RESOLVED')) fail('Responders can only resolve incidents.', 403);
   const incidentId = key(input.incidentId, 'incident ID');
@@ -374,6 +378,7 @@ function applyCommandCenterCommand(state, uid, input, ids, timestamp) {
     const found = findTeam(state, teamId);
     const agencyProfile = state.agency?.[found?.agencyId]?.profile;
     if (!found || agencyProfile?.active !== true) fail('Team agency is inactive or missing.');
+    if (agencyProfile.type === 'BARANGAY') fail('Barangay units are not dispatched.');
     const { agencyId, team } = found;
     if (team.active !== true || team.removedAt) fail('Team is inactive.');
     if (Boolean(team.isSimulation) !== simulation) fail('Simulation and live operations must use separate teams.');
@@ -450,15 +455,20 @@ function applyCommandCenterClosure(state, uid, input, ids, timestamp) {
 export { applyCommandCenterClosure };
 
 // An agency can have several types. The first one is also kept as its main `type`.
-const AGENCY_TYPES = ['PUBLIC_SAFETY', 'FIRE', 'RESCUE', 'POLICE', 'MEDICAL', 'DISASTER', 'OTHER'];
+// BARANGAY is a barangay unit: one per Tabuk barangay, never combined with other types. Its officials see the incidents
+// inside their barangay and their tanods' live GPS, but never acknowledge, dispatch, resolve or file response reports.
+const AGENCY_TYPES = ['PUBLIC_SAFETY', 'FIRE', 'RESCUE', 'POLICE', 'MEDICAL', 'DISASTER', 'OTHER', 'BARANGAY'];
 function agencyTypes(input) {
   const raw = Array.isArray(input?.types) ? input.types : [input?.type];
   const types = [...new Set(raw.map(value => str(value, 'agency type')))];
   if (!types.length) fail('Choose at least one agency type.');
   if (types.some(type => !AGENCY_TYPES.includes(type))) fail('Invalid agency type.');
+  if (types.includes('BARANGAY') && types.length > 1) fail('A barangay unit cannot have other agency types.');
   return types;
 }
-export { AGENCY_TYPES, agencyTypes };
+const isBarangayUnit = agency => agency?.profile?.type === 'BARANGAY';
+const BARANGAY_VIEW_ONLY = 'Barangay units can view incidents but not respond to them.';
+export { AGENCY_TYPES, agencyTypes, isBarangayUnit, BARANGAY_VIEW_ONLY };
 
 // One-person patrol units (see createPatrolUnit) end with their incident: once a unit has no active assignment left,
 // its responder is back to "not on a team" and the unit is removed (kept for reports, hidden everywhere else).

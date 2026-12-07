@@ -1,10 +1,11 @@
 import { CITY, PUSH_TOKENS, ALERT_NOTIFICATIONS } from '../config/data-paths.js';
-import { skipReason, tabukBarangay, activeResponderUids, responderTokens, alertMessage, isDeadTokenError, chunk } from './rules/alert-notification.rules.js';
+import { skipReason, tabukBarangay, activeResponderUids, alertAudience, responderTokens, alertMessage, isDeadTokenError, chunk } from './rules/alert-notification.rules.js';
 import { staffProfiles } from './rules/layout.rules.js';
 
 const ALREADY_CLAIMED = Symbol('already claimed');
 
 // Pushes a new citizen alert to every active responder's phone, once, and only when the alert is inside Tabuk City.
+// Barangay tanods receive it only when it is inside their own barangay.
 // dependencies:
 //   repository  read(path), transact(path, change), removeIf(path, shouldRemove)
 //   push        send(message, tokens) -> [{ token, ok, errorCode }] in the same order as tokens
@@ -43,7 +44,8 @@ function createAlertNotifications({ repository, push, boundaries, now }) {
     if (!barangay) return { status: 'OUTSIDE_TABUK' };
     // Responders are kept in their agency's branch (agency/{agencyId}/responders).
     const [agencies, tokenStore] = await Promise.all([repository.read(`${CITY}/agency`), repository.read(PUSH_TOKENS)]);
-    const recipients = responderTokens(activeResponderUids(staffProfiles({ agency: agencies })), tokenStore);
+    // Barangay tanods get only alerts inside their own barangay (alertAudience).
+    const recipients = responderTokens(activeResponderUids(alertAudience(staffProfiles({ agency: agencies }), agencies, barangay.pcode)), tokenStore);
     const area = { barangay: barangay.name, barangayCode: barangay.pcode };
     if (!recipients.length) return { status: 'NO_RECIPIENTS', ...area, recipients: 0 };
 

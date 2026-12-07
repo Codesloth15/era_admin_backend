@@ -1,5 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createService } from '../services/agency.service.js';
@@ -7,6 +8,7 @@ import { CITY } from '../config/data-paths.js';
 import { code, hotline } from '../services/rules/agency.rules.js';
 import { allProfiles, allResponseReports, findTeam, profileOf, putProfile, refreshIndexes } from '../services/rules/layout.rules.js';
 import { roadRoutingCandidates, routeIncident } from '../services/rules/incident.rules.js';
+import { barangayFeature, insideBarangay } from '../services/rules/alert-notification.rules.js';
 import { createRoadRouting } from '../model/road-routing.model.js';
 import { createFirebaseDependencies } from '../database/firebase.js';
 import { readConfig } from '../config/env.js';
@@ -533,6 +535,68 @@ test('agency admins choose their own agency station, and no other account can', 
   await assert.rejects(s.service.setAdminStation('responder', { stationId: 'fireStation' }), /permission/);
   await s.service.setAdminStation('fireAdmin', { stationId: null });
   assert.equal(s.user('fireAdmin').stationId, null);
+});
+
+test('administrators set and remove their own profile photo; old files are deleted', async () => {
+  const s = await responderSetup();
+  s.person('command', { role: 'COMMAND_ADMIN', active: true });
+  s.person('responder', { role: 'RESPONDER', agencyId: 'BFP', active: true });
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]).toString('base64');
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32)]).toString('base64');
+
+  await assert.rejects(s.service.setAccountPhoto('fireAdmin', { contentType: 'image/gif', data: png }), /JPG, PNG or WebP/);
+  await assert.rejects(s.service.setAccountPhoto('fireAdmin', { contentType: 'image/jpeg', data: png }), /does not match/);
+  await assert.rejects(s.service.setAccountPhoto('fireAdmin', { contentType: 'image/png', data: 'A'.repeat(4.3 * 1024 * 1024) }), /3 MB/);
+  await assert.rejects(s.service.setAccountPhoto('responder', { contentType: 'image/png', data: png }), /permission/);
+  assert.equal(s.stored.size, 0);
+
+  const first = await s.service.setAccountPhoto('fireAdmin', { contentType: 'image/png', data: png });
+  const firstPath = s.user('fireAdmin').photo.path;
+  assert.ok(firstPath.startsWith('profile-photos/fireAdmin/') && firstPath.endsWith('.png'));
+  assert.equal(first.photoUrl, `https://files.test/${firstPath}`);
+  assert.equal(s.user('fireAdmin').photo.url, first.photoUrl);
+  assert.ok(s.stored.has(firstPath));
+  s.tick();
+  await s.service.setAccountPhoto('fireAdmin', { contentType: 'image/jpeg', data: jpg });
+  const secondPath = s.user('fireAdmin').photo.path;
+  assert.notEqual(secondPath, firstPath); assert.equal(s.stored.has(firstPath), false); assert.ok(s.stored.has(secondPath));
+
+  await s.service.setAccountPhoto('command', { contentType: 'image/png', data: png });
+  await s.service.setAccountPhoto('root', { contentType: 'image/png', data: png });
+  assert.ok(s.user('command').photo.path.startsWith('profile-photos/command/'));
+  assert.ok(s.user('root').photo.path.startsWith('profile-photos/root/'));
+  assert.equal(s.user('fireAdmin').photo.path, secondPath);
+
+  await s.service.removeAccountPhoto('fireAdmin');
+  assert.equal(s.user('fireAdmin').photo ?? null, null); assert.equal(s.stored.has(secondPath), false);
+  await assert.rejects(s.service.removeAccountPhoto('responder'), /permission/);
+});
+
+test('barangay administrators set and remove their unit logo; it is listed in the agency directory', async () => {
+  const s = await responderSetup();
+  s.city().agency.BRGY_APPAS = { profile: { name: 'Barangay Appas', type: 'BARANGAY', barangayCode: 'PH1', active: true } };
+  s.person('appasAdmin', { role: 'AGENCY_ADMIN', agencyId: 'BRGY_APPAS', active: true, authProvisioned: true });
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]).toString('base64');
+
+  await assert.rejects(s.service.setBarangayLogo('fireAdmin', { contentType: 'image/png', data: png }), /barangay administrators/);
+  await assert.rejects(s.service.setBarangayLogo('appasAdmin', { contentType: 'image/gif', data: png }), /JPG, PNG or WebP/);
+  assert.equal(s.stored.size, 0);
+
+  const first = await s.service.setBarangayLogo('appasAdmin', { contentType: 'image/png', data: png });
+  const firstPath = s.city().agency.BRGY_APPAS.profile.logo.path;
+  assert.ok(firstPath.startsWith('barangay-logos/BRGY_APPAS/'));
+  assert.equal(first.logoUrl, `https://files.test/${firstPath}`);
+  assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BRGY_APPAS.logoUrl, first.logoUrl);
+  assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BFP.logoUrl, undefined);
+  s.tick();
+  await s.service.setBarangayLogo('appasAdmin', { contentType: 'image/png', data: png });
+  assert.equal(s.stored.has(firstPath), false);
+
+  const secondPath = s.city().agency.BRGY_APPAS.profile.logo.path;
+  await s.service.removeBarangayLogo('appasAdmin');
+  assert.equal(s.city().agency.BRGY_APPAS.profile.logo ?? null, null); assert.equal(s.stored.has(secondPath), false);
+  assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BRGY_APPAS.logoUrl, undefined);
+  await assert.rejects(s.service.removeBarangayLogo('fireAdmin'), /barangay administrators/);
 });
 
 test('agencies record the emergencies they respond to; only System Administrators change them', async () => {
@@ -2008,4 +2072,100 @@ test('a patrolling responder without a team is dispatched as a one-person unit t
   assert.notEqual(second.teamId, teamId);
   await s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'other', status: 'CANCELLED', expectedVersion: s.city().incidents.other.version });
   assert.equal(s.user('liza').teamId, null); assert.ok(s.city().agency.BFP.teams[second.teamId].removedAt);
+});
+
+test('barangay units: one per barangay, a hall placed by hand inside it, every incident but only its own response, view-only', async () => {
+  const boundaries = JSON.parse(fs.readFileSync(new URL('../config/tabuk-barangays.json', import.meta.url), 'utf8'));
+  const appas = barangayFeature('PH1403213003', boundaries);
+  const s = await responderSetup();
+  await assert.rejects(s.service.createAgency('root', { type: 'BARANGAY', barangayCode: 'PH9999999999' }), /Choose a barangay/);
+  await assert.rejects(s.service.createAgency('root', { types: ['BARANGAY', 'FIRE'], barangayCode: 'PH1403213003' }), /cannot have other agency types/);
+  const created = await s.service.createAgency('root', { type: 'BARANGAY', barangayCode: 'PH1403213003', hotline: '0917 123 4567' });
+  assert.equal(created.id, 'BRGY_APPAS');
+  const { profile, stations } = s.city().agency.BRGY_APPAS;
+  assert.equal(profile.type, 'BARANGAY'); assert.deepEqual(profile.types, ['BARANGAY']); assert.deepEqual(profile.emergencyTypes ?? [], []);
+  assert.equal(profile.barangayCode, 'PH1403213003'); assert.equal(profile.barangayName, 'Appas'); assert.equal(profile.name, 'Barangay Appas');
+  assert.equal(profile.contactEmail, '');
+  assert.equal(stations, undefined, 'the admins place the hall themselves');
+  assert.equal(s.city().public_hotlines.agency_BRGY_APPAS.hotline, '0917 123 4567');
+  await assert.rejects(s.service.createAgency('root', { type: 'BARANGAY', barangayCode: 'PH1403213003', code: 'APPAS_TWO' }), /already has a unit/);
+  const list = (await s.service.barangayList('root')).data;
+  assert.equal(list.length, 43); assert.equal(list[0].name, 'Agbannawag');
+  assert.equal(list.find(item => item.pcode === 'PH1403213003').unitId, 'BRGY_APPAS');
+  assert.equal(list.find(item => item.pcode === 'PH1403213001').unitId, null);
+  await assert.rejects(s.service.barangayList('fireAdmin'), /denied/);
+  await assert.rejects(s.service.setAgencyEmergencies('root', 'BRGY_APPAS', { emergencyTypes: ['FIRE'] }), /do not respond to emergencies/);
+
+  s.person('appasAdmin', { role: 'AGENCY_ADMIN', agencyId: 'BRGY_APPAS', active: true, authProvisioned: true });
+  s.city().incidents = {
+    inside: { type: 'FIRE', status: 'RECEIVED', version: 0, location: { latitude: 17.4428316, longitude: 121.4535439 } },
+    outside: { type: 'FIRE', status: 'RECEIVED', version: 0, location: { latitude: 17.372562, longitude: 121.558679 } },
+    noPoint: { type: 'FIRE', status: 'RECEIVED', version: 0 },
+  };
+  assert.deepEqual(Object.keys((await s.service.agencyDispatchData('appasAdmin', 'incidents')).data).sort(), ['inside', 'noPoint', 'outside'], 'every incident, view only');
+  assert.deepEqual(Object.keys((await s.service.dashboard('appasAdmin')).feed).sort(), ['inside', 'noPoint', 'outside']);
+  assert.deepEqual(Object.keys((await s.service.agencyDispatchData('fireAdmin', 'incidents')).data).sort(), ['inside', 'noPoint', 'outside']);
+
+  // The response inside the barangay: other agencies' active assignments there, their units by agency name and the
+  // units' live GPS without names. Nothing outside the barangay, no closed assignment, no notification jobs.
+  s.city().agency.BFP.teams = { fireTeam: { name: 'Fire team', stationId: 'fireStation', active: true, status: 'DISPATCHED' } };
+  s.city().dispatch_assignments = {
+    there: { incidentId: 'inside', teamId: 'fireTeam', agencyId: 'BFP', agencyName: 'BFP', status: 'EN_ROUTE' },
+    elsewhere: { incidentId: 'outside', teamId: 'fireTeam', agencyId: 'BFP', status: 'EN_ROUTE' },
+    done: { incidentId: 'inside', teamId: 'fireTeam', agencyId: 'BFP', status: 'COMPLETED' },
+  };
+  s.city().responder_locations = {
+    ben: { teamId: 'fireTeam', agencyId: 'BFP', latitude: 17.44, longitude: 121.45, updatedAt: 1, displayName: 'Ben', email: 'ben@example.com' },
+    other: { teamId: 'someoneElse', agencyId: 'PNP', latitude: 17.4, longitude: 121.4, updatedAt: 1 },
+  };
+  const view = async collection => (await s.service.agencyDispatchData('appasAdmin', collection)).data;
+  assert.deepEqual(Object.keys(await view('dispatch_assignments')), ['there']);
+  const units = await view('teams');
+  assert.deepEqual(Object.keys(units), ['fireTeam']); assert.equal(units.fireTeam.agencyId, 'BFP');
+  assert.equal(units.fireTeam.name, s.city().agency.BFP.profile.name);
+  assert.deepEqual(await view('responding_locations'), { ben: { teamId: 'fireTeam', agencyId: 'BFP', latitude: 17.44, longitude: 121.45, updatedAt: 1 } });
+  assert.deepEqual(await view('notification_jobs'), {});
+  await assert.rejects(s.service.agencyDispatchData('fireAdmin', 'responding_locations'), /Unsupported/);
+  assert.deepEqual(Object.keys((await s.service.agencyDispatchData('fireAdmin', 'dispatch_assignments')).data).sort(), ['done', 'elsewhere', 'there']);
+  s.city().dispatch_assignments = {};
+
+  // View-only: no acknowledge, dispatch, resolve or response reports.
+  for (const command of [{ action: 'acknowledge', incidentId: 'inside' }, { action: 'close', status: 'RESOLVED', incidentId: 'inside', expectedVersion: 0 }]) {
+    await assert.rejects(s.service.agencyDispatchCommand('appasAdmin', command), /view incidents but not respond/);
+  }
+  // The hall is placed by hand, only inside the barangay.
+  const hall = { id: 'BRGY_APPAS_HALL', name: 'Barangay hall', location: 'Purok 1, Appas' };
+  await assert.rejects(s.service.saveResource('appasAdmin', 'BRGY_APPAS', 'stations', { ...hall, latitude: 17.372562, longitude: 121.558679 }), /inside Barangay Appas/);
+  await s.service.saveResource('appasAdmin', 'BRGY_APPAS', 'stations', { ...hall, latitude: 17.4428316, longitude: 121.4535439 });
+  assert.equal(insideBarangay(s.city().agency.BRGY_APPAS.stations.BRGY_APPAS_HALL, appas), true);
+  // The maps draw it as a barangay hall: station records carry the owning agency's type.
+  assert.equal((await s.service.stationDirectory('appasAdmin')).data.BRGY_APPAS_HALL.agencyType, 'BARANGAY');
+  await s.service.setAdminStation('appasAdmin', { stationId: 'BRGY_APPAS_HALL' });
+  assert.equal(s.user('appasAdmin').stationId, 'BRGY_APPAS_HALL');
+  // Barangay units may have teams (BERT, Tanod, Health team); they are still never dispatched (below).
+  await s.service.saveTeamSetup('appasAdmin', 'BRGY_APPAS', { name: 'BERT', stationId: 'BRGY_APPAS_HALL', members: [] });
+  const bert = Object.entries(s.city().agency.BRGY_APPAS.teams).find(([, team]) => team.name === 'BERT');
+  assert.ok(bert);
+  assert.equal((await s.service.agencyDispatchData('appasAdmin', 'teams')).data[bert[0]].name, 'BERT');
+  const report = { emergencyType: 'FIRE', TIME_CALL: '08:00', TIME_ARRIVAL: '08:10', DATE: '2026-11-10', NAME_OF_CALLER: 'Caller', CONCERN: 'Fire', SCENE_LOCATION: 'Appas', AMBULANCE: 'None', CASUALTY: 0, TEAM: 'Tanod', TAG: '', patients: [] };
+  await assert.rejects(s.service.submitResponseReport('appasAdmin', report), /do not file response reports/);
+
+  // Vehicles at the hall, and the unit's own contact details.
+  await s.service.saveVehicle('appasAdmin', 'BRGY_APPAS', { unitCode: 'APPAS-1', type: 'PATROL_CAR', stationId: 'BRGY_APPAS_HALL' });
+  assert.equal(Object.values(s.city().agency.BRGY_APPAS.vehicles)[0].unitCode, 'APPAS-1');
+  await s.service.updateAgencyContact('appasAdmin', 'BRGY_APPAS', { contactNumber: '0917 765 4321', contactEmail: ' Appas@Example.com ', address: 'Purok 1, Appas' });
+  assert.equal(s.city().agency.BRGY_APPAS.profile.contactEmail, 'appas@example.com');
+  assert.equal(s.city().agency.BRGY_APPAS.profile.address, 'Purok 1, Appas');
+  assert.equal(s.city().agency.BRGY_APPAS.profile.name, 'Barangay Appas');
+  await assert.rejects(s.service.updateAgencyContact('appasAdmin', 'BFP', { address: 'Elsewhere' }), /denied/);
+
+  // Never recommended by routing, even with an emergency type and an available team saved by mistake.
+  s.city().agency.BRGY_APPAS.profile.emergencyTypes = ['FIRE'];
+  s.city().agency.BRGY_APPAS.teams = { tanods: { name: 'Tanods', stationId: 'BRGY_APPAS_HALL', active: true, status: 'AVAILABLE' } };
+  s.person('command', { role: 'COMMAND_ADMIN', active: true });
+  const staffIncident = await s.service.createStaffIncident('command', { type: 'FIRE', latitude: 17.4428316, longitude: 121.4535439 });
+  assert.equal(s.city().incidents[staffIncident.id].recommendedAgencies?.BRGY_APPAS, undefined);
+  // The Command Center cannot dispatch it either.
+  s.city().incidents.inside.version = 0;
+  await assert.rejects(s.service.commandCenterCommand('command', 'inside', 'dispatch', { teamId: 'tanods', expectedVersion: 0 }), /not dispatched/);
 });

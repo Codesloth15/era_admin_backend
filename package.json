@@ -20,7 +20,7 @@
     "google-auth-library": "^9.15.1"
   },
   "engines": {
-    "node": ">=22.9.0"
+    "node": "22.x"
   },
   "type": "module",
   "devDependencies": {

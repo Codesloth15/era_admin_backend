@@ -1,8 +1,12 @@
+import fs from 'node:fs';
 import { CITY } from '../config/data-paths.js';
 import { fail, key, syncPublicHotlines } from './rules/agency.rules.js';
 import { profileOf, profilePath, transactCity } from './rules/layout.rules.js';
 
-function createAgencyContext({ repository: repo, auth, files, roadRouting, id, now = Date.now }) {
+// Tabuk City barangay boundaries (GeoJSON), read once: barangay units see the incidents inside their boundary.
+const TABUK_BARANGAYS = JSON.parse(fs.readFileSync(new URL('../config/tabuk-barangays.json', import.meta.url), 'utf8'));
+
+function createAgencyContext({ repository: repo, auth, files, roadRouting, id, now = Date.now, boundaries = TABUK_BARANGAYS }) {
   // A signed-in person's profile, found through their access_control entry.
   const profile = async uid => {
     const path = profilePath(uid, await repo.read(`${CITY}/access_control/${uid}`));
@@ -40,7 +44,7 @@ function createAgencyContext({ repository: repo, auth, files, roadRouting, id, n
     });
   }
   const pending = item => item.status.startsWith('PENDING_') && item.expiresAt > now();
-  return { repo, auth, files, roadRouting, id, now, profile, permit, actor, mutate, pending };
+  return { repo, auth, files, roadRouting, id, now, boundaries, profile, permit, actor, mutate, pending };
 }
 
 export { createAgencyContext };
