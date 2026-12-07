@@ -572,31 +572,39 @@ test('administrators set and remove their own profile photo; old files are delet
   await assert.rejects(s.service.removeAccountPhoto('responder'), /permission/);
 });
 
-test('barangay administrators set and remove their unit logo; it is listed in the agency directory', async () => {
+test('agency administrators (barangay or response agency) set and remove their agency logo; it is listed in the agency directory', async () => {
   const s = await responderSetup();
   s.city().agency.BRGY_APPAS = { profile: { name: 'Barangay Appas', type: 'BARANGAY', barangayCode: 'PH1', active: true } };
   s.person('appasAdmin', { role: 'AGENCY_ADMIN', agencyId: 'BRGY_APPAS', active: true, authProvisioned: true });
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]).toString('base64');
 
-  await assert.rejects(s.service.setBarangayLogo('fireAdmin', { contentType: 'image/png', data: png }), /barangay administrators/);
-  await assert.rejects(s.service.setBarangayLogo('appasAdmin', { contentType: 'image/gif', data: png }), /JPG, PNG or WebP/);
+  await assert.rejects(s.service.setAgencyLogo('responder', { contentType: 'image/png', data: png }), /agency's administrators|permission/);
+  await assert.rejects(s.service.setAgencyLogo('appasAdmin', { contentType: 'image/gif', data: png }), /JPG, PNG or WebP/);
   assert.equal(s.stored.size, 0);
 
-  const first = await s.service.setBarangayLogo('appasAdmin', { contentType: 'image/png', data: png });
+  const first = await s.service.setAgencyLogo('appasAdmin', { contentType: 'image/png', data: png });
   const firstPath = s.city().agency.BRGY_APPAS.profile.logo.path;
   assert.ok(firstPath.startsWith('barangay-logos/BRGY_APPAS/'));
   assert.equal(first.logoUrl, `https://files.test/${firstPath}`);
   assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BRGY_APPAS.logoUrl, first.logoUrl);
   assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BFP.logoUrl, undefined);
   s.tick();
-  await s.service.setBarangayLogo('appasAdmin', { contentType: 'image/png', data: png });
+  await s.service.setAgencyLogo('appasAdmin', { contentType: 'image/png', data: png });
   assert.equal(s.stored.has(firstPath), false);
 
   const secondPath = s.city().agency.BRGY_APPAS.profile.logo.path;
-  await s.service.removeBarangayLogo('appasAdmin');
+  await s.service.removeAgencyLogo('appasAdmin');
   assert.equal(s.city().agency.BRGY_APPAS.profile.logo ?? null, null); assert.equal(s.stored.has(secondPath), false);
   assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BRGY_APPAS.logoUrl, undefined);
-  await assert.rejects(s.service.removeBarangayLogo('fireAdmin'), /barangay administrators/);
+
+  // A response agency's administrator changes their own agency's logo, only theirs.
+  const fire = await s.service.setAgencyLogo('fireAdmin', { contentType: 'image/png', data: png });
+  assert.ok(s.city().agency.BFP.profile.logo.path.startsWith('agency-logos/BFP/'));
+  assert.equal((await s.service.agencyDirectory('fireAdmin')).data.BFP.logoUrl, fire.logoUrl);
+  assert.equal(s.city().agency.BRGY_APPAS.profile.logo ?? null, null);
+  await s.service.removeAgencyLogo('fireAdmin');
+  assert.equal(s.city().agency.BFP.profile.logo ?? null, null);
+  await assert.rejects(s.service.removeAgencyLogo('responder'), /agency's administrators|permission/);
 });
 
 test('agencies record the emergencies they respond to; only System Administrators change them', async () => {
@@ -984,6 +992,7 @@ test('a responder on the assigned team resolves the incident; only the Command C
   s.city().responder_locations = {
     assigned: { mode: 'ASSIGNMENT', assignmentId: 'a1', teamId: 'fireTeam' },
     voluntary: { mode: 'VOLUNTARY', teamId: 'fireTeam' },
+    patrolling: { mode: 'PATROL', teamId: 'fireTeam' },
     unrelated: { mode: 'ASSIGNMENT', assignmentId: 'elsewhere', teamId: 'otherTeam' },
   };
   await assert.rejects(s.service.resolveAssignment('otherResponder', 'a1'), /assigned team/);
@@ -997,6 +1006,7 @@ test('a responder on the assigned team resolves the incident; only the Command C
   assert.equal(s.city().dispatch_assignments.a1.status, 'COMPLETED');
   assert.equal(s.city().responder_locations.assigned, undefined);
   assert.equal(s.city().responder_locations.voluntary.mode, 'VOLUNTARY');
+  assert.equal(s.city().responder_locations.patrolling.mode, 'PATROL');
   assert.equal(s.city().responder_locations.unrelated.assignmentId, 'elsewhere');
   assert.equal(s.team('fireTeam').status, 'AVAILABLE');
   assert.ok(Object.values(s.city().incident_events.fire).some(event => event.type === 'INCIDENT_RESOLVED' && event.actorId === 'responder'));
@@ -2072,6 +2082,33 @@ test('a patrolling responder without a team is dispatched as a one-person unit t
   assert.notEqual(second.teamId, teamId);
   await s.service.agencyDispatchCommand('fireAdmin', { action: 'close', incidentId: 'other', status: 'CANCELLED', expectedVersion: s.city().incidents.other.version });
   assert.equal(s.user('liza').teamId, null); assert.ok(s.city().agency.BFP.teams[second.teamId].removedAt);
+});
+
+test('the Command Center dispatches any agency\'s patrolling responder as a one-person unit that ends with the incident', async () => {
+  const s = await responderSetup();
+  s.person('command', { role: 'COMMAND_ADMIN', active: true, displayName: 'Ops' });
+  s.person('liza', { role: 'RESPONDER', active: true, agencyId: 'BFP', stationId: 'fireStation', displayName: 'Liza Daoas' });
+  s.person('ben', { role: 'RESPONDER', active: true, agencyId: 'BFP', displayName: 'Ben', teamId: 'engine1' });
+  s.city().agency.BFP.teams = { engine1: { name: 'Engine 1', stationId: 'fireStation', active: true, status: 'AVAILABLE' } };
+  s.city().incidents = { rescue: { type: 'RESCUE', status: 'VERIFIED', version: 1 } };
+  const dispatch = (responderUid, by = 'command') => s.service.commandCenterDispatchResponder(by, 'rescue', { responderUid, expectedVersion: s.city().incidents.rescue.version });
+
+  await assert.rejects(dispatch('ben'), /on a team/);
+  await assert.rejects(dispatch('liza', 'fireAdmin'), /Command Center/);
+  assert.equal(s.user('liza').teamId, undefined, 'a refused dispatch leaves no unit behind');
+  assert.equal(Object.keys(s.city().agency.BFP.teams).length, 1);
+
+  const { teamId } = await dispatch('liza');
+  const unit = s.city().agency.BFP.teams[teamId];
+  assert.equal(unit.name, 'Patrol · Liza Daoas'); assert.equal(unit.patrol, true); assert.equal(unit.status, 'DISPATCHED');
+  assert.equal(s.user('liza').teamId, teamId);
+  const assignment = Object.values(s.city().dispatch_assignments).find(item => item.teamId === teamId);
+  assert.equal(assignment.agencyId, 'BFP'); assert.equal(assignment.assignedBy, 'command'); assert.equal(assignment.status, 'PENDING_ACKNOWLEDGMENT');
+  assert.equal(s.city().incidents.rescue.status, 'DISPATCHED');
+
+  // Resolving from the Command Center ends the unit.
+  await s.service.closeIncident('command', 'rescue', { status: 'RESOLVED', expectedVersion: s.city().incidents.rescue.version });
+  assert.equal(s.user('liza').teamId, null); assert.ok(s.city().agency.BFP.teams[teamId].removedAt);
 });
 
 test('barangay units: one per barangay, a hall placed by hand inside it, every incident but only its own response, view-only', async () => {

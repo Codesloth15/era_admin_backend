@@ -64,13 +64,15 @@ function setTeamVehicle({ state, agency, teamId, vehicleId, timestamp, refuseTak
 
 // A one-person unit for a patrolling responder (not on a team) about to be dispatched. Called inside the dispatch
 // transaction; the dispatch checks that follow (acknowledged incident, agency boundary) still apply.
+// An agency administrator dispatches their own agency's responders; the Command Center any agency's (2026-12-07).
 function createPatrolUnit(state, uid, input, teamId, timestamp) {
   const operator = profileOf(state, uid);
-  if (operator?.role !== 'AGENCY_ADMIN' || operator.active !== true) fail('Only agency administrators can dispatch a patrolling responder.', 403);
-  const agencyId = operator.agencyId;
+  const command = operator?.active === true && ['SYSTEM_ADMIN', 'COMMAND_ADMIN'].includes(operator.role);
+  if (!command && (operator?.role !== 'AGENCY_ADMIN' || operator.active !== true)) fail('Only agency administrators and the Command Center can dispatch a patrolling responder.', 403);
+  const responderUid = key(input.responderUid, 'responder');
+  const agencyId = command ? profileOf(state, responderUid)?.agencyId : operator.agencyId;
   const agency = state.agency?.[agencyId];
   if (agency?.profile?.active !== true) fail('An active agency is required.');
-  const responderUid = key(input.responderUid, 'responder');
   const user = responderOf(agency, responderUid);
   if (!user || user.agencyId !== agencyId) fail('Responder does not belong to this agency.', 403);
   if (user.active === false) fail('This responder is inactive.');
@@ -105,21 +107,23 @@ function createAgencyManagement(context) {
     }, role === 'COMMAND_ADMIN');
     return previousPath;
   };
-  // Barangay logos: the unit's own administrators only. Returns the unit's agency ID.
-  const barangayLogoUnit = async uid => {
+  // Agency logos (a barangay unit's or a response agency's): the agency's own administrators only. An agency
+  // administrator's profile picture is the agency logo. Returns { agencyId, barangay }.
+  const LOGO_REFUSED = "Only the agency's administrators can change its logo.";
+  const agencyLogoUnit = async uid => {
     const operator = await actor(uid);
-    if (operator?.role !== 'AGENCY_ADMIN') fail('Only barangay administrators can change the barangay logo.', 403);
+    if (operator?.role !== 'AGENCY_ADMIN') fail(LOGO_REFUSED, 403);
     const unit = { profile: await repo.read(`${CITY}/agency/${key(operator.agencyId, 'agency')}/profile`) };
-    if (!isBarangayUnit(unit)) fail('Only barangay administrators can change the barangay logo.', 403);
-    return operator.agencyId;
+    if (!unit.profile) fail(LOGO_REFUSED, 403);
+    return { agencyId: operator.agencyId, barangay: isBarangayUnit(unit) };
   };
-  // Saves (or clears, with null) the unit's logo and returns the previous file path.
-  const saveBarangayLogo = async (uid, action, logo) => {
-    const agencyId = await barangayLogoUnit(uid);
+  // Saves (or clears, with null) the agency's logo and returns the previous file path.
+  const saveAgencyLogo = async (uid, action, logo) => {
+    const { agencyId } = await agencyLogoUnit(uid);
     let previousPath = null;
     await mutate(uid, agencyId, false, action, null, state => {
       const profile = state.agency?.[agencyId]?.profile;
-      if (!isBarangayUnit(state.agency?.[agencyId])) fail('Only barangay administrators can change the barangay logo.', 403);
+      if (!profile) fail(LOGO_REFUSED, 403);
       previousPath = profile.logo?.path || null;
       profile.logo = logo;
     });
@@ -396,22 +400,23 @@ function createAgencyManagement(context) {
       await removeFile(await saveAccountPhoto(uid, 'ACCOUNT_PHOTO_REMOVED', null));
       return { message: 'Photo removed.' };
     },
-    // A barangay unit's administrators set or remove its logo (shown on the hall card). Same file handling as photos.
-    async setBarangayLogo(uid, input) {
+    // An agency's administrators set or remove its logo (their profile picture; shown on its hall or station card).
+    // Same file handling as photos.
+    async setAgencyLogo(uid, input) {
       const image = imageInput(input);
-      const agencyId = await barangayLogoUnit(uid); // checked before anything is uploaded
+      const { agencyId, barangay } = await agencyLogoUnit(uid); // checked before anything is uploaded
       if (!files) fail('Image storage is not configured.', 503);
       const timestamp = now();
-      const path = `barangay-logos/${agencyId}/logo-${timestamp}.${image.ext}`;
+      const path = `${barangay ? 'barangay-logos' : 'agency-logos'}/${agencyId}/logo-${timestamp}.${image.ext}`;
       const url = await files.save(path, image.buffer, image.contentType);
       let previousPath;
-      try { previousPath = await saveBarangayLogo(uid, 'BARANGAY_LOGO_UPDATED', { url, path, contentType: image.contentType, updatedAt: timestamp }); }
+      try { previousPath = await saveAgencyLogo(uid, 'AGENCY_LOGO_UPDATED', { url, path, contentType: image.contentType, updatedAt: timestamp }); }
       catch (error) { await removeFile(path); throw error; }
       if (previousPath !== path) await removeFile(previousPath);
       return { logoUrl: url, message: 'Logo updated.' };
     },
-    async removeBarangayLogo(uid) {
-      await removeFile(await saveBarangayLogo(uid, 'BARANGAY_LOGO_REMOVED', null));
+    async removeAgencyLogo(uid) {
+      await removeFile(await saveAgencyLogo(uid, 'AGENCY_LOGO_REMOVED', null));
       return { message: 'Logo removed.' };
     },
     // Only System Administrators create Command Center admins. The profile is saved in command_center/admins.
@@ -1018,4 +1023,4 @@ function createAgencyManagement(context) {
   };
 }
 
-export { createAgencyManagement };
+export { createAgencyManagement, createPatrolUnit };

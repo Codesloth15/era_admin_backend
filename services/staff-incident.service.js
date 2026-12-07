@@ -2,6 +2,7 @@ import { CITY, INCIDENTS } from '../config/data-paths.js';
 import { applyCommandCenterClosure, applyCommandCenterCommand, fail, isBarangayUnit, key } from './rules/agency.rules.js';
 import { roadRoutingCandidates, routeIncident, staffIncidentInput } from './rules/incident.rules.js';
 import { FINISHED_INCIDENT_STATUSES, incidentSummary, profileOf, transactCity } from './rules/layout.rules.js';
+import { createPatrolUnit } from './agency-management.service.js';
 
 const COMMAND_ROLES = ['SYSTEM_ADMIN', 'COMMAND_ADMIN'];
 // The active agencies that incidents can be routed to, with their emergency types and station points.
@@ -154,6 +155,18 @@ function createStaffIncidents({ repo, roadRouting, id, now }) {
       const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id() }; const timestamp = now();
       await transactCity(repo, state => applyCommandCenterCommand(state, uid, { ...input, action, incidentId }, ids, timestamp));
       return { message: action === 'dispatch' ? 'Team dispatched.' : action === 'priority' ? 'Priority changed.' : 'Incident acknowledged.' };
+    },
+    // Command Center: dispatch a patrolling responder (not on a team) of any agency (input: { responderUid,
+    // expectedVersion }). A one-person unit "Patrol · <name>" is created and dispatched in the same transaction, with the
+    // same checks as a team dispatch; it is removed when the incident ends.
+    async commandCenterDispatchResponder(uid, incidentId, input = {}) {
+      const ids = { assignmentId: id(), eventId: id(), jobId: id(), auditId: id(), teamId: id() }; const timestamp = now();
+      // applyCommandCenterCommand refuses anyone but the Command Center; the whole transaction (unit included) is then dropped.
+      await transactCity(repo, state => {
+        const teamId = createPatrolUnit(state, uid, input, ids.teamId, timestamp);
+        return applyCommandCenterCommand(state, uid, { expectedVersion: input.expectedVersion, action: 'dispatch', incidentId, teamId }, ids, timestamp);
+      });
+      return { teamId: ids.teamId, message: 'Responder dispatched.' };
     },
     // Command Center: resolve, cancel or close an incident (input: { status, expectedVersion }).
     async closeIncident(uid, incidentId, input) {
