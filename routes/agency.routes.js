@@ -21,9 +21,14 @@ export function createAgencyRouter(service) {
   router.get('/command-stations', controller.commandStations);
   router.post('/command-stations', controller.createCommandStation);
   router.get('/directory', controller.agencyDirectory);
+  router.get('/barangays', controller.barangayList);
   router.get('/revision', controller.revision);
   router.post('/account-role', controller.consolidateAccountRole);
   router.post('/account-station', controller.setAdminStation);
+  router.post('/account-photo', controller.setAccountPhoto);
+  router.post('/account-photo/delete', controller.removeAccountPhoto);
+  router.post('/barangay-logo', controller.setBarangayLogo);
+  router.post('/barangay-logo/delete', controller.removeBarangayLogo);
   router.use('/owner', createOwnerRouter(service));
   router.post('/:code/admins', controller.createAgencyAdmin);
   router.get('/dispatch-data', controller.agencyDispatchData);
@@ -49,6 +54,7 @@ export function createAgencyRouter(service) {
   router.post('/:code/status', controller.status);
   // Before the /:code/:collection catch-all.
   router.post('/:code/hotline', controller.updateAgencyHotline);
+  router.post('/:code/contact', controller.updateAgencyContact);
   router.post('/:code/:collection', controller.saveResource);
   return router;
 }

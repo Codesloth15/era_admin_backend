@@ -63,14 +63,14 @@ function areaLocationInput(value, publishing) {
   return { latitude: round(latitude), longitude: round(longitude), radiusMeters, label: text(value.label, 'affected area name', 120, publishing) };
 }
 
-// One optional cover image. The type is checked against the file's own bytes, not just its label.
+// Uploaded images: advisory covers and profile photos. The type is checked against the file's own bytes, not just its label.
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const IMAGE_TYPES = {
   'image/jpeg': { ext: 'jpg', matches: bytes => bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff },
   'image/png': { ext: 'png', matches: bytes => bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
   'image/webp': { ext: 'webp', matches: bytes => bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP' },
 };
-function advisoryImageInput(input) {
+function imageInput(input) {
   const type = IMAGE_TYPES[input?.contentType];
   if (!type) fail('Use a JPG, PNG or WebP image.');
   if (typeof input.data !== 'string' || !input.data || input.data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(input.data)) fail('The image must be 3 MB or smaller.');
@@ -88,4 +88,4 @@ const publicAdvisory = advisory => ({
   imageUrl: advisory.image?.url || null,
 });
 
-export { CATEGORIES, SEVERITIES, AREAS, RADII, COMMAND_CENTER, MAX_IMAGE_BYTES, advisoryInput, advisoryImageInput, publicAdvisory };
+export { CATEGORIES, SEVERITIES, AREAS, RADII, COMMAND_CENTER, MAX_IMAGE_BYTES, advisoryInput, imageInput, imageInput as advisoryImageInput, publicAdvisory };

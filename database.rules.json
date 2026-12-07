@@ -74,6 +74,10 @@
           ".write": false,
           ".indexOn": ["issuedAt"]
         },
+        "public_hotlines": {
+          ".read": true,
+          ".write": false
+        },
         "shared_locations": {
           ".read": "auth != null && (root.child('server/City of Tabuk/users').child(auth.uid).child('active').val() === true || (!root.child('server/City of Tabuk/users').child(auth.uid).exists() && root.child('users').child(auth.uid).child('active').val() === true))",
           ".indexOn": [

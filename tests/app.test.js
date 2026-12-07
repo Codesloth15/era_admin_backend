@@ -118,3 +118,18 @@ test('a POST without a JSON body gets the service validation message, not a serv
     assert.equal((await response.json()).error, 'Invalid agency ID.');
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('profile photos may be up to 4.5 MB; other requests keep the small body limit', async () => {
+  const auth = { async verifyIdToken() { return { uid: 'actor' }; } };
+  const service = { async setAccountPhoto(uid, body) { return { size: body.data.length }; }, async setAdminStation() { return { message: 'ok' }; } };
+  const server = createApp({ service, auth }).listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/api/agencies`;
+  const post = (path, body) => fetch(`${base}${path}`, { method: 'POST', headers: { Authorization: 'Bearer t', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    const photo = await post('/account-photo', { contentType: 'image/jpeg', data: 'A'.repeat(1024 * 1024) });
+    assert.equal(photo.status, 200);
+    assert.deepEqual(await photo.json(), { size: 1024 * 1024 });
+    assert.equal((await post('/account-station', { stationId: 'A'.repeat(1024 * 1024) })).status, 413);
+  } finally { server.close(); }
+});

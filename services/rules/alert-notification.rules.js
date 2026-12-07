@@ -50,10 +50,27 @@ function tabukBarangay(location, boundaries) {
   return feature ? { name: feature.properties.name, pcode: feature.properties.pcode } : null;
 }
 
+// The boundary of one Tabuk City barangay by its PSGC code, or null.
+const barangayFeature = (pcode, boundaries) => (boundaries?.features || []).find(item => item?.properties?.pcode === pcode) || null;
+
+// Is the GPS point inside this barangay's boundary?
+function insideBarangay(location, feature) {
+  const latitude = Number(location?.latitude); const longitude = Number(location?.longitude);
+  if (!feature || location?.latitude == null || location?.longitude == null || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return false;
+  return rings(feature.geometry).some(([outer, ...holes]) => outer && inRing(longitude, latitude, outer) && !holes.some(hole => inRing(longitude, latitude, hole)));
+}
+
 // Every active responder account in the city.
 const activeResponderUids = users => Object.entries(users || {})
   .filter(([, user]) => user?.role === 'RESPONDER' && user.active === true)
   .map(([uid]) => uid);
+
+// Barangay tanods (responders of a BARANGAY unit) receive only alerts inside their own barangay; every other
+// responder receives all alerts in the city. users: profiles by uid; agencies: the city's agency branch.
+const alertAudience = (users, agencies, pcode) => Object.fromEntries(Object.entries(users || {}).filter(([, user]) => {
+  const unit = agencies?.[user?.agencyId]?.profile;
+  return unit?.type !== 'BARANGAY' || unit.barangayCode === pcode;
+}));
 
 // One entry per distinct token for the given responders. Responders without a saved token are skipped.
 function responderTokens(uids, tokenStore) {
@@ -90,5 +107,5 @@ function chunk(items, size = MAX_TOKENS_PER_SEND) {
 
 export {
   MAX_ALERT_AGE_MS, ALERT_CHANNEL_ID, MAX_TOKENS_PER_SEND,
-  skipReason, tabukBarangay, activeResponderUids, responderTokens, alertMessage, isDeadTokenError, chunk,
+  skipReason, tabukBarangay, barangayFeature, insideBarangay, activeResponderUids, alertAudience, responderTokens, alertMessage, isDeadTokenError, chunk,
 };

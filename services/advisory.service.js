@@ -1,6 +1,7 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, key } from './rules/agency.rules.js';
 import { COMMAND_CENTER, advisoryInput, advisoryImageInput, publicAdvisory } from './rules/advisory.rules.js';
+import { transactCity } from './rules/layout.rules.js';
 
 // Drafts live in advisories (backend only). Published advisories are copied to
 // public_advisories, which signed-in citizens can read.
@@ -22,11 +23,10 @@ function createAdvisories(context) {
     const operator = await actor(uid);
     const timestamp = now(); const auditId = id();
     let result;
-    await repo.transact(CITY, state => {
-      state ||= {};
+    await transactCity(repo, state => {
       result = update(state, operator, timestamp);
-      state.command_center ||= {}; state.command_center.audit_logs ||= {};
-      state.command_center.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: advisoryId, agencyId: operator.agencyId || null, action, timestamp };
+      state.audit_logs ||= {};
+      state.audit_logs[auditId] = { actorUid: uid, targetUid: null, resourceId: advisoryId, agencyId: operator.agencyId || null, action, timestamp };
       return state;
     });
     return result;

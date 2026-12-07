@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createAlertNotifications } from '../services/alert-notification.service.js';
 import { skipReason, tabukBarangay, alertMessage, MAX_ALERT_AGE_MS } from '../services/rules/alert-notification.rules.js';
 import { CITY, PUSH_TOKENS, ALERT_NOTIFICATIONS } from '../config/data-paths.js';
+import { putProfile } from '../services/rules/layout.rules.js';
 
 const boundaries = JSON.parse(fs.readFileSync(new URL('../config/tabuk-barangays.json', import.meta.url), 'utf8'));
 const NOW = 1_800_000_000_000;
@@ -12,7 +13,7 @@ const TABUK = { latitude: 17.4428316, longitude: 121.4535439, address: 'CFV3+5CG
 const MANILA = { latitude: 14.5995, longitude: 120.9842, address: 'Manila' };
 const alert = (overrides = {}) => ({ type: 'FIRE', priority: 'HIGH', status: 'RECEIVED', isSimulation: false, createdAt: NOW - 1000, location: TABUK, ...overrides });
 
-function setup({ users = {}, tokens = {}, send } = {}) {
+function setup({ users = {}, tokens = {}, send, profiles = {} } = {}) {
   const data = {};
   const get = path => path.split('/').reduce((value, part) => value?.[part], data) ?? null;
   const set = (path, value) => {
@@ -20,7 +21,12 @@ function setup({ users = {}, tokens = {}, send } = {}) {
     const parent = parts.reduce((node, part) => (node[part] ||= {}), data);
     if (value === null) delete parent[last]; else parent[last] = value;
   };
-  set(`${CITY}/users`, users);
+  // Each account is stored in its role's branch (agency responders, admins, citizens).
+  const city = {};
+  for (const [uid, user] of Object.entries(users)) putProfile(city, uid, user.role === 'RESPONDER' ? { agencyId: 'BFP', ...user } : user);
+  // Agency profiles by agency ID (barangay units carry type BARANGAY and their barangayCode).
+  for (const [agencyId, profile] of Object.entries(profiles)) ((city.agency ||= {})[agencyId] ||= {}).profile = profile;
+  set(CITY, city);
   set(PUSH_TOKENS, tokens);
   const repository = {
     async read(path) { return structuredClone(get(path)); },
@@ -71,6 +77,26 @@ test('the message names the alert type and barangay and carries the alert key fo
   assert.equal(alertMessage('a', alert({ type: 'MEDICAL', location: { ...TABUK, address: '' } }), { name: 'Bulanao' }).notification.body, 'Brgy. Bulanao');
   assert.equal(alertMessage('a', alert({ type: 'MEDICAL' }), { name: 'X' }).notification.title, 'New rescue alert');
   assert.equal(alertMessage('a', alert({ type: 'SOMETHING' }), { name: 'X' }).notification.title, 'New emergency alert');
+});
+
+test('barangay tanods get only alerts inside their own barangay; other responders get every Tabuk alert', async () => {
+  // The TABUK test point is in Barangay Appas (PH1403213003).
+  const s = setup({
+    users: {
+      fire: { role: 'RESPONDER', active: true, agencyId: 'BFP' },
+      appasTanod: { role: 'RESPONDER', active: true, agencyId: 'BRGY_APPAS' },
+      agbannawagTanod: { role: 'RESPONDER', active: true, agencyId: 'BRGY_AGBANNAWAG' },
+    },
+    profiles: {
+      BFP: { type: 'FIRE', active: true },
+      BRGY_APPAS: { type: 'BARANGAY', barangayCode: 'PH1403213003', active: true },
+      BRGY_AGBANNAWAG: { type: 'BARANGAY', barangayCode: 'PH1403213001', active: true },
+    },
+    tokens: { fire: { fcmToken: 'tokenFire' }, appasTanod: { fcmToken: 'tokenAppas' }, agbannawagTanod: { fcmToken: 'tokenAgbannawag' } },
+  });
+  const outcome = await s.service.notifyNewIncident('alert1', alert());
+  assert.equal(outcome.status, 'SENT'); assert.equal(outcome.barangayCode, 'PH1403213003');
+  assert.deepEqual(s.sent[0].tokens.sort(), ['tokenAppas', 'tokenFire']);
 });
 
 test('a Tabuk alert goes once to every active responder with a token, and the result is logged', async () => {

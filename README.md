@@ -110,7 +110,19 @@ Each agency profile and each station can store one `hotline`, the public emergen
 
 - `POST /api/agencies/:code/hotline` with `{ hotline }` sets or, when empty, removes an agency's hotline. Allowed for that agency's own administrator and for System Administrators; recorded in the audit log as `AGENCY_HOTLINE_UPDATED`.
 - Station hotlines are part of the station form (`POST /api/agencies/:code/stations`). A station edit that sends no `hotline` keeps the saved one.
-- `GET /api/agencies/directory` returns every agency's public details (`name`, `type`, `active`, `hotline`) to any signed-in administrator. It never includes members, emails or invitations.
+- `GET /api/agencies/directory` returns every agency's public details (`name`, `type`, `active`, `hotline`, and `barangayCode` for barangay units) to any signed-in administrator. It never includes members, emails or invitations.
+- `POST /api/agencies/:code/contact` with `{ contactNumber, contactEmail, address }` saves an agency's contact details (address required, the other two may be empty). Allowed for that agency's own administrator and for System Administrators; audit action `AGENCY_CONTACT_UPDATED`. Name, code and type cannot be changed here.
+
+## Barangay units
+
+A barangay unit is an agency with `type: 'BARANGAY'` linked to one City of Tabuk barangay by its PSGC code (`barangayCode`, e.g. `PH1403213003`, checked against `config/tabuk-barangays.json`). Barangay officials sign in as that unit's `AGENCY_ADMIN`; tanods are its responders and share their GPS from the responder app. A unit may have teams (BERT, Tanod, Health team) with members and a vehicle, like any agency, but it is never dispatched.
+
+- **List:** `GET /api/agencies/barangays` (System Administrators) returns the 43 barangays `{ pcode, name, unitId }` by name; `unitId` is the agency ID of the barangay's unit, or null. Sentra uses it for its "Create barangay unit" form.
+- **Create:** `POST /api/agencies` with `{ type: 'BARANGAY', barangayCode, hotline?, contactNumber?, contactEmail?, address?, name?, code? }` (System Administrators). One unit per barangay. Name defaults to "Barangay {name}", code to `BRGY_{NAME}`. `emergencyTypes` is empty and the type cannot be combined with others. No station is created: the unit's admins place the "Barangay hall" themselves with the station form (`POST /api/agencies/:code/stations`), and every station of a barangay unit must be inside its barangay (`Place the station inside Barangay {name}.`). The first administrator uses the existing invitation flow.
+- **Sees:** every incident in the city, view only, like any agency (`/dispatch-data?collection=incidents`, `/dashboard`). The web admin alerts barangay admins only to requests inside their barangay. Members, stations, vehicles, the unit's responder GPS points and advisories work as for any agency.
+- **Follows the response:** for a barangay unit, `dispatch_assignments` returns every agency's active assignments to incidents inside the barangay, `teams` returns those dispatched units (named by their agency, with vehicle type and status), and the barangay-only `responding_locations` returns those units' responder GPS points without names or emails. `notification_jobs` is empty.
+- **Refused:** acknowledge, dispatch (including patrol dispatch), resolve, cancel, response reports, and setting emergency types. Routing never recommends a barangay unit, and the Command Center cannot dispatch it.
+- **Alerts:** tanods receive push notifications only for alerts inside their own barangay; other responders still receive every Tabuk alert.
 
 ## Database rules and deployment
 
