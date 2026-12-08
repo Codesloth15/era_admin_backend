@@ -70,7 +70,7 @@ test('Tabuk City check uses the GPS point against the official barangay boundari
 
 test('the message names the alert type and barangay and carries the alert key for the app', () => {
   const message = alertMessage('alert1', alert({ type: 'ROAD_ACCIDENT' }), { name: 'Bulanao', pcode: 'PH1403213010' });
-  assert.equal(message.notification.title, 'New road accident alert');
+  assert.equal(message.notification.title, 'New vehicular accident alert');
   assert.equal(message.notification.body, `Brgy. Bulanao · ${TABUK.address}`);
   assert.deepEqual(message.data, { incidentId: 'alert1', type: 'ROAD_ACCIDENT', priority: 'HIGH' });
   assert.deepEqual(message.android, { priority: 'high', notification: { channelId: 'emergency_alerts' } });
