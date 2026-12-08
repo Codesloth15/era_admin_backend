@@ -658,6 +658,10 @@ test('a Road Accident recommends every agency that covers it, and the nearest st
   assert.equal(routed.leadAgencyId, 'BFP');
   assert.deepEqual(routed.recommendedAgencies, { BFP: true, CDRRMC: true, PNP: true });
   assert.equal(routed.recommendedStations.CDRRMC, 'cdrrmo');
+  // The citizen app's VEHICULAR_ACCIDENT code routes the same as ROAD_ACCIDENT.
+  assert.deepEqual(routeIncident('VEHICULAR_ACCIDENT', nearTabuk, routingAgencies(), {}), routed);
+  // Landslide is its own type; agencies that cover Rescue (here only CDRRMC) respond to it.
+  assert.deepEqual(routeIncident('LANDSLIDE', nearTabuk, routingAgencies(), {}).recommendedAgencies, { CDRRMC: true });
 });
 
 test('a Rescue incident is recommended only to agencies that cover Medical', () => {

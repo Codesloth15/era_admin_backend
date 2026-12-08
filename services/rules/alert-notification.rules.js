@@ -13,7 +13,9 @@ const MAX_TOKENS_PER_SEND = 500;
 const FINISHED_STATUSES = ['RESOLVED', 'CANCELLED', 'CLOSED'];
 // FCM error codes meaning the phone's token will never work again (app uninstalled, data cleared).
 const DEAD_TOKEN_ERRORS = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'];
-const TYPE_LABELS = { FIRE: 'fire', ROAD_ACCIDENT: 'road accident', RESCUE: 'rescue', POLICE: 'police' };
+const TYPE_LABELS = { FIRE: 'fire', ROAD_ACCIDENT: 'vehicular accident', RESCUE: 'rescue', POLICE: 'police', LANDSLIDE: 'landslide' };
+// Citizen "Others" reports (OTHER) are handled as police but not announced as police.
+const RAW_TYPE_LABELS = { OTHER: 'emergency' };
 const MAX_ADDRESS_LENGTH = 150;
 
 // Why an alert gets no push, or null when it should be pushed.
@@ -86,7 +88,7 @@ function responderTokens(uids, tokenStore) {
 }
 
 function alertMessage(incidentId, incident, barangay) {
-  const label = TYPE_LABELS[normalizeIncidentType(incident.type)] || 'emergency';
+  const label = RAW_TYPE_LABELS[incident.type] || TYPE_LABELS[normalizeIncidentType(incident.type)] || 'emergency';
   const address = typeof incident.location?.address === 'string' ? incident.location.address.trim().slice(0, MAX_ADDRESS_LENGTH) : '';
   const body = [`Brgy. ${barangay.name}`, address].filter(Boolean).join(' · ');
   return {

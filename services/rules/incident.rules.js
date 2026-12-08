@@ -1,9 +1,10 @@
 import { fail } from './agency.rules.js';
 
-// Incident types: Fire, Road accident, Rescue and Police. The old MEDICAL and OTHER codes (saved by the citizen app
-// and earlier staff reports) mean RESCUE and POLICE.
-const INCIDENT_TYPES = ['FIRE', 'ROAD_ACCIDENT', 'RESCUE', 'POLICE'];
-const LEGACY_TYPES = { MEDICAL: 'RESCUE', OTHER: 'POLICE' };
+// Incident types: Fire, Vehicular Accident, Rescue, Police and Landslide. The citizen app saves vehicular accidents as
+// VEHICULAR_ACCIDENT (ROAD_ACCIDENT before), routed as ROAD_ACCIDENT. The old MEDICAL code means RESCUE, and
+// citizen "Others" reports (OTHER) are handled as POLICE.
+const INCIDENT_TYPES = ['FIRE', 'ROAD_ACCIDENT', 'RESCUE', 'POLICE', 'LANDSLIDE'];
+const LEGACY_TYPES = { MEDICAL: 'RESCUE', OTHER: 'POLICE', VEHICULAR_ACCIDENT: 'ROAD_ACCIDENT' };
 const normalizeIncidentType = type => LEGACY_TYPES[type] || type;
 // Rough Philippine bounds, so a misplaced click far outside the country is rejected.
 const inPhilippines = (latitude, longitude) => latitude >= 4 && latitude <= 22 && longitude >= 116 && longitude <= 127;
@@ -37,10 +38,12 @@ const stationKey = (agencyId, stationId) => `${agencyId}/${stationId}`;
 function qualifyingStations(type, location, agencies, routing) {
   if (!Number.isFinite(location?.latitude) || !Number.isFinite(location?.longitude)) return null;
   const wanted = normalizeIncidentType(type);
+  // Agencies that cover Rescue also respond to landslides.
+  const accepted = wanted === 'LANDSLIDE' ? ['LANDSLIDE', 'RESCUE'] : [wanted];
   const radiusKm = Number.isFinite(routing?.radiusKm) && routing.radiusKm > 0 ? routing.radiusKm : DEFAULT_RADIUS_KM;
   const origin = { latitude: location.latitude, longitude: location.longitude };
   return agencies
-    .filter(agency => agency.active !== false && (agency.emergencyTypes || []).some(item => normalizeIncidentType(item) === wanted))
+    .filter(agency => agency.active !== false && (agency.emergencyTypes || []).some(item => accepted.includes(normalizeIncidentType(item))))
     .map(agency => ({
       agencyId: agency.id,
       stations: agency.stations
