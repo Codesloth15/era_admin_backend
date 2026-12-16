@@ -88,4 +88,18 @@ const publicAdvisory = advisory => ({
   imageUrl: advisory.image?.url || null,
 });
 
-export { CATEGORIES, SEVERITIES, AREAS, RADII, COMMAND_CENTER, MAX_IMAGE_BYTES, advisoryInput, imageInput, imageInput as advisoryImageInput, publicAdvisory };
+// Who may issue citizen notices (advisories and hazard zones): command staff for the Command Center or
+// any active agency, everyone else only for their own agency.
+const commandRole = operator => ['SYSTEM_ADMIN', 'COMMAND_ADMIN'].includes(operator?.role);
+function issuersOf(operator, agencies = {}) {
+  if (!commandRole(operator)) {
+    const agencyId = operator.agencyId;
+    return [{ id: agencyId, name: agencies[agencyId]?.profile?.name || agencyId }];
+  }
+  return [{ id: COMMAND_CENTER, name: 'Command Center' }, ...Object.entries(agencies)
+    .filter(([, agency]) => agency?.profile?.active === true)
+    .map(([agencyId, agency]) => ({ id: agencyId, name: agency.profile.name || agencyId }))];
+}
+const inIssuerScope = (operator, item) => commandRole(operator) || item?.agencyId === operator.agencyId;
+
+export { CATEGORIES, SEVERITIES, AREAS, RADII, COMMAND_CENTER, MAX_IMAGE_BYTES, commandRole, issuersOf, inIssuerScope, advisoryInput, imageInput, imageInput as advisoryImageInput, publicAdvisory };

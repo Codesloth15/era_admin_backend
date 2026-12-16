@@ -1,0 +1,16 @@
+{
+  "rules": {
+    "server": {
+      "City of Tabuk": {
+        "hazard_zones": {
+          ".read": false,
+          ".write": false
+        },
+        "public_hazard_zones": {
+          ".read": "auth != null",
+          ".write": false
+        }
+      }
+    }
+  }
+}

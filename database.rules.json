@@ -77,6 +77,14 @@
           ".write": false,
           ".indexOn": ["issuedAt"]
         },
+        "hazard_zones": {
+          ".read": false,
+          ".write": false
+        },
+        "public_hazard_zones": {
+          ".read": "auth != null",
+          ".write": false
+        },
         "public_hotlines": {
           ".read": true,
           ".write": false

@@ -1625,6 +1625,63 @@ test('advisories: drafts stay private, publishing copies to public_advisories, a
   assert.equal(s.city().advisories[other.id], undefined);
 });
 
+test('hazard zones: polygon outline, drafts stay private, publishing copies to public_hazard_zones, agencies stay in scope', async () => {
+  const s = await responderSetup();
+  s.person('command', { role: 'COMMAND_ADMIN', active: true });
+  const boundary = [{ latitude: 17.41, longitude: 121.44 }, { latitude: 17.42, longitude: 121.44 }, { latitude: 17.42, longitude: 121.45 }];
+  const draft = { name: 'Chico River bank, Purok 3', hazardType: 'FLOOD', riskLevel: 'HIGH', agencyId: 'BFP', description: 'Floods in heavy rain.', boundary };
+
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, name: ' ' }), /zone name/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, agencyId: 'PNP' }), /own agency/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, hazardType: 'VOLCANO' }), /hazard type/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, riskLevel: 'EXTREME' }), /risk level/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, boundary: [...boundary, { latitude: 51.5, longitude: 0 }] }), /on the map/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, boundary: boundary.map(point => ({ ...point, latitude: 17.41 })) }), /no area/);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, boundary: Array.from({ length: 201 }, () => boundary[0]) }), /at most 200/);
+
+  // Drafts may have an unfinished outline; publishing needs at least 3 points.
+  const { id } = await s.service.saveHazardZone('fireAdmin', { ...draft, boundary: boundary.slice(0, 2) });
+  assert.equal(s.city().hazard_zones[id].status, 'DRAFT');
+  assert.equal(s.city().hazard_zones[id].agencyName, s.city().agency.BFP.profile.name);
+  assert.equal(s.city().public_hazard_zones, undefined);
+  await assert.rejects(s.service.publishHazardZone('fireAdmin', id), /at least 3 points/);
+
+  assert.ok((await s.service.listHazardZones('fireAdmin')).hazardZones[id]);
+  assert.equal((await s.service.listHazardZones('policeAdmin')).hazardZones[id], undefined);
+  assert.ok((await s.service.listHazardZones('command')).issuers.some(item => item.id === 'COMMAND_CENTER'));
+  await assert.rejects(s.service.publishHazardZone('policeAdmin', id), /not found/);
+
+  // A closing point that repeats the first corner is dropped.
+  await s.service.saveHazardZone('fireAdmin', { ...draft, id, boundary: [...boundary, boundary[0]] });
+  assert.equal(s.city().hazard_zones[id].boundary.length, 3);
+  await s.service.publishHazardZone('fireAdmin', id);
+  const published = s.city().public_hazard_zones[id];
+  assert.equal(published.name, draft.name); assert.equal(published.riskLevel, 'HIGH'); assert.equal(published.boundary.length, 3);
+  assert.equal(published.createdBy, undefined); assert.equal(published.status, undefined); assert.ok(published.publishedAt);
+
+  // Live zones can be edited with the publishing checks; the citizen copy follows.
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, id, boundary: [] }), /at least 3 points/);
+  const edited = await s.service.saveHazardZone('fireAdmin', { ...draft, id, riskLevel: 'MODERATE' });
+  assert.match(edited.message, /Citizens see the change/);
+  assert.equal(s.city().hazard_zones[id].status, 'PUBLISHED');
+  assert.equal(s.city().public_hazard_zones[id].riskLevel, 'MODERATE');
+  assert.equal(s.city().public_hazard_zones[id].publishedAt, published.publishedAt);
+  await assert.rejects(s.service.deleteHazardZone('fireAdmin', id), /Only drafts/);
+
+  await s.service.archiveHazardZone('command', id);
+  assert.equal(s.city().hazard_zones[id].status, 'ARCHIVED');
+  assert.equal(s.city().public_hazard_zones[id], undefined);
+  await assert.rejects(s.service.saveHazardZone('fireAdmin', { ...draft, id }), /Unarchive/);
+  await s.service.unarchiveHazardZone('fireAdmin', id);
+  assert.equal(s.city().hazard_zones[id].status, 'DRAFT');
+  assert.equal(s.city().public_hazard_zones[id], undefined);
+  await s.service.deleteHazardZone('fireAdmin', id);
+  assert.equal(s.city().hazard_zones[id], undefined);
+  for (const action of ['HAZARD_ZONE_PUBLISHED', 'HAZARD_ZONE_ARCHIVED', 'HAZARD_ZONE_DRAFT_DELETED']) {
+    assert.ok(Object.values(s.city().audit_logs).some(log => log.action === action && log.resourceId === id));
+  }
+});
+
 test('staff emergencies: created from a map click in the citizen incident shape, by allowed roles only', async () => {
   const s = await responderSetup();
   s.person('command', { role: 'COMMAND_ADMIN', active: true, displayName: 'Ops Desk' });
@@ -1918,14 +1975,15 @@ test('team leader is a responder on the team; leaving or deletion clears it; one
 
 test('agency dashboard lists its teams live assignments with the incident they respond to', async () => {
   const s = await stationResourcesSetup();
+  s.people({ ...s.users(), dispatcher: { displayName: 'Mara Bagano', role: 'COMMAND_ADMIN', active: true } });
   s.city().incidents = { grass: { title: 'Grass fire', type: 'FIRE', leadAgencyId: 'PNP', location: { barangay: 'Agbannawag' } } };
   s.city().dispatch_assignments = {
-    live: { incidentId: 'grass', teamId: 'engine1', agencyId: 'BFP', status: 'EN_ROUTE', assignedAt: 500 },
+    live: { incidentId: 'grass', teamId: 'engine1', agencyId: 'BFP', status: 'EN_ROUTE', assignedAt: 500, acknowledgedAt: 560, assignedBy: 'dispatcher' },
     done: { incidentId: 'grass', teamId: 'engine2', agencyId: 'BFP', status: 'COMPLETED' },
     drill: { incidentId: 'grass', teamId: 'engine2', agencyId: 'BFP', status: 'EN_ROUTE', isSimulation: true },
     police: { incidentId: 'grass', teamId: 'other', agencyId: 'PNP', status: 'EN_ROUTE' },
   };
-  assert.deepEqual((await s.service.dashboard('fireAdmin')).assignments, { live: { teamId: 'engine1', incidentId: 'grass', status: 'EN_ROUTE', assignedAt: 500,
+  assert.deepEqual((await s.service.dashboard('fireAdmin')).assignments, { live: { teamId: 'engine1', incidentId: 'grass', status: 'EN_ROUTE', assignedAt: 500, acknowledgedAt: 560, assignedByName: 'Mara Bagano',
     incidentTitle: 'Grass fire', incidentType: 'FIRE', incidentLeadAgencyId: 'PNP', incidentPlace: 'Agbannawag' } });
 });
 
