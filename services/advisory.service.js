@@ -1,6 +1,6 @@
 import { CITY } from '../config/data-paths.js';
 import { fail, key } from './rules/agency.rules.js';
-import { COMMAND_CENTER, advisoryInput, advisoryImageInput, publicAdvisory } from './rules/advisory.rules.js';
+import { advisoryInput, advisoryImageInput, inIssuerScope as inScope, issuersOf, publicAdvisory } from './rules/advisory.rules.js';
 import { transactCity } from './rules/layout.rules.js';
 
 // Drafts live in advisories (backend only). Published advisories are copied to
@@ -8,17 +8,6 @@ import { transactCity } from './rules/layout.rules.js';
 function createAdvisories(context) {
   const { repo, actor, files, id, now } = context;
   const removeFile = async path => { if (path && files) { try { await files.remove(path); } catch { /* an orphaned file is harmless */ } } };
-  const commandRole = operator => ['SYSTEM_ADMIN', 'COMMAND_ADMIN'].includes(operator.role);
-  const issuersOf = (operator, agencies = {}) => {
-    if (!commandRole(operator)) {
-      const agencyId = operator.agencyId;
-      return [{ id: agencyId, name: agencies[agencyId]?.profile?.name || agencyId }];
-    }
-    return [{ id: COMMAND_CENTER, name: 'Command Center' }, ...Object.entries(agencies)
-      .filter(([, agency]) => agency?.profile?.active === true)
-      .map(([agencyId, agency]) => ({ id: agencyId, name: agency.profile.name || agencyId }))];
-  };
-  const inScope = (operator, advisory) => commandRole(operator) || advisory?.agencyId === operator.agencyId;
   const change = async (uid, action, advisoryId, update) => {
     const operator = await actor(uid);
     const timestamp = now(); const auditId = id();

@@ -5,6 +5,7 @@ import { createInvitations } from './invitation.service.js';
 import { createAgencyDashboard } from './agency-dashboard.service.js';
 import { createResponseReports } from './response-report.service.js';
 import { createAdvisories } from './advisory.service.js';
+import { createHazardZones } from './hazard-zone.service.js';
 import { createStaffIncidents } from './staff-incident.service.js';
 
 function createService(dependencies) {
@@ -17,6 +18,7 @@ function createService(dependencies) {
     ...createAgencyDashboard(context),
     ...createResponseReports(context),
     ...createAdvisories(context),
+    ...createHazardZones(context),
     ...createStaffIncidents(context),
   };
 }

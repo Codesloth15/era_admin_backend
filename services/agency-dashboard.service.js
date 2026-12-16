@@ -60,7 +60,9 @@ function createAgencyDashboard(context) {
         && teamIds.has(item.teamId) && item.incidentId && item.status && !CLOSED_ASSIGNMENT_STATUSES.includes(item.status) && item.isSimulation !== true);
       const assignments = Object.fromEntries(await Promise.all(active.map(async ([assignmentId, item]) => {
         const incident = await repo.read(`${INCIDENTS}/${key(item.incidentId)}`) || {};
-        return [assignmentId, { teamId: item.teamId, incidentId: item.incidentId, status: item.status, assignedAt: item.assignedAt || null,
+        // Who dispatched the team, by name only (station page "Units on incidents").
+        const dispatcher = item.assignedBy ? await profile(key(item.assignedBy)) : null;
+        return [assignmentId, { teamId: item.teamId, incidentId: item.incidentId, status: item.status, assignedAt: item.assignedAt || null, acknowledgedAt: item.acknowledgedAt || null, assignedByName: dispatcher?.displayName || '',
           incidentTitle: incident.title || '', incidentType: incident.type || incident.emergencyType || '',
           // Whether this agency leads the incident or supports another agency (station page "On incidents").
           incidentLeadAgencyId: incident.leadAgencyId || null,

@@ -4,6 +4,7 @@ import { createInvitationController } from '../controller/invitation.controller.
 import { createResponseReportRouter } from './response-report.routes.js';
 import { createIncidentRouter } from './incident.routes.js';
 import { createAdvisoryRouter } from './advisory.routes.js';
+import { createHazardZoneRouter } from './hazard-zone.routes.js';
 import { createOwnerRouter } from './owner.routes.js';
 import { createInvitationRouter } from './invitation.routes.js';
 
@@ -16,6 +17,7 @@ export function createAgencyRouter(service) {
   router.use('/response-reports', createResponseReportRouter(service));
   router.use('/incidents', createIncidentRouter(service));
   router.use('/advisories', createAdvisoryRouter(service));
+  router.use('/hazard-zones', createHazardZoneRouter(service));
   router.get('/', controller.list);
   router.get('/stations', controller.stationDirectory);
   router.get('/command-stations', controller.commandStations);
