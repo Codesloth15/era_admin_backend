@@ -101,26 +101,23 @@ test('response reports enforce team submission, agency review, correction and im
   await assert.rejects(s.service.responseReportData('responder'), /Active ERA/);
 });
 
-test('command admins manage stations and responder assignments without privileged agency access', async () => {
+test('command admins only view agency resources: no station, responder or agency changes', async () => {
   const s = await responderSetup();
   s.person('command', { role: 'COMMAND_ADMIN', active: true });
   const responder = await s.service.createResponder('fireAdmin', 'BFP', s.input);
-  await s.service.saveResource('command', 'BFP', 'stations', { id: 'newStation', name: 'New station', location: 'Tabuk', latitude: 17.4, longitude: 121.4 });
-  await s.service.assignStation('command', 'BFP', { uid: responder.uid, stationId: 'newStation' });
-  assert.equal(s.user(responder.uid).stationId, 'newStation');
-  assert.equal(s.city().agency.BFP.responders[responder.uid].stationId, 'newStation');
+  // The Command Center views other agencies' resources but never changes them (asked by the user 2026-12-17).
+  await assert.rejects(s.service.saveResource('command', 'BFP', 'stations', { id: 'newStation', name: 'New station', location: 'Tabuk', latitude: 17.4, longitude: 121.4 }), /permission/);
+  await s.service.saveResource('fireAdmin', 'BFP', 'stations', { id: 'newStation', name: 'New station', location: 'Tabuk', latitude: 17.4, longitude: 121.4 });
+  await assert.rejects(s.service.assignStation('command', 'BFP', { uid: responder.uid, stationId: 'newStation' }), /permission/);
+  assert.notEqual(s.city().agency.BFP.responders[responder.uid].stationId, 'newStation');
   assert.equal((await s.service.list('command')).agencies.length, 2);
   // The list carries each agency's active vehicles (for the Agencies & stations page); removed ones are left out.
   s.city().agency.BFP.vehicles = { truck: { type: 'FIRE_TRUCK', stationId: 'newStation' }, old: { type: 'AMBULANCE', active: false } };
   const bfp = (await s.service.list('command')).agencies.find(agency => agency.id === 'BFP');
   assert.deepEqual(Object.keys(bfp.vehicles), ['truck']);
-  await assert.rejects(s.service.assignStation('command', 'PNP', { uid: responder.uid, stationId: null }), /does not belong/);
-  await assert.rejects(s.service.assignStation('command', 'BFP', { uid: responder.uid, stationId: 'missing' }), /Station does not belong/);
   await assert.rejects(s.service.saveResource('command', 'BFP', 'teams', { name: 'Team' }), /permission/);
   await assert.rejects(s.service.createAgency('command', { emergencyTypes: ['FIRE'], name: 'Other', code: 'OTHER', type: 'OTHER', contactEmail: 'office@example.com', contactNumber: '123', address: 'Tabuk' }), /permission/);
   await assert.rejects(s.service.status('command', 'BFP', { active: false }), /permission/);
-  await s.service.assignStation('command', 'BFP', { uid: responder.uid, stationId: null });
-  assert.equal(s.user(responder.uid).stationId, null);
   s.user('command').active = false;
   await assert.rejects(s.service.list('command'), /permission/);
 });
@@ -321,7 +318,7 @@ test('station maps include newly saved agency stations and the stations of every
   s.person('command', { role: 'COMMAND_ADMIN', active: true });
   s.city().agency.BFP.stations.saved = { name: 'Old copy', latitude: 1, longitude: 2 };
   s.city().agency.PNP.stations = { city: { name: 'Police station', location: { latitude: 17.2, longitude: 121.2 } } };
-  await s.service.saveResource('command', 'BFP', 'stations', { id: 'saved', name: 'New fire station', location: 'Bulanao, Tabuk', latitude: 17.45, longitude: 121.45 });
+  await s.service.saveResource('fireAdmin', 'BFP', 'stations', { id: 'saved', name: 'New fire station', location: 'Bulanao, Tabuk', latitude: 17.45, longitude: 121.45 });
   const result = (await s.service.stationDirectory('command')).data;
   assert.equal(result.saved.name, 'New fire station');
   assert.equal(result.saved.agencyId, 'BFP');
@@ -1917,6 +1914,10 @@ test('one vehicle per team: from the team station, not shared, kept while respon
   s.city().dispatch_assignments = { busy: { incidentId: 'one', teamId: 'engine1', status: 'EN_ROUTE' } };
   await assert.rejects(s.service.assignTeamVehicle('fireAdmin', 'BFP', 'engine1', { vehicleId: e1 }), /active assignment/);
   await assert.rejects(s.service.removeVehicle('fireAdmin', 'BFP', e2), /active assignment/);
+  // B40: its status is locked while responding, but other details can still be saved.
+  await assert.rejects(s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e2, unitCode: 'E-2', status: 'UNDER_MAINTENANCE', backOn: '2026-12-20' })), /changing the vehicle's status/);
+  await s.service.saveVehicle('fireAdmin', 'BFP', vehicle({ id: e2, unitCode: 'E-2', plateNumber: 'SJK 4822' }));
+  assert.equal(bfp().vehicles[e2].status, 'READY'); assert.equal(bfp().vehicles[e2].plateNumber, 'SJK 4822');
   s.city().dispatch_assignments.busy.status = 'COMPLETED';
   // Moving the team to another station takes its vehicle along.
   await s.service.saveResource('fireAdmin', 'BFP', 'teams', { id: 'engine1', name: 'Engine 1', stationId: 'northStation' });
