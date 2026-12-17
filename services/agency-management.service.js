@@ -840,7 +840,7 @@ function createAgencyManagement(context) {
         agency.stations ||= {};
         // Preserve operational fields on existing stations.
         agency.stations[resourceId] = { ...agency.stations[resourceId], ...value, updatedAt: now() };
-      }, true);
+      });
       return { message: 'Station saved.' };
     },
     async assignStation(uid, agencyId, input) {
@@ -855,7 +855,7 @@ function createAgencyManagement(context) {
         if (stationId && !activeStation(agency, stationId)) fail('Station does not belong to this agency.');
         if (user.teamId && agency.teams?.[user.teamId]?.stationId && agency.teams[user.teamId].stationId !== stationId) fail('Responder team belongs to another station. Update the team assignment first.');
         user.stationId = stationId;
-      }, true);
+      });
       return { message: 'Responder station assignment saved.' };
     },
     // Only the agency's own administrator can remove a station. The station record is kept, but hidden.
@@ -903,6 +903,10 @@ function createAgencyManagement(context) {
           && String(other.unitCode || '').toLowerCase() === value.unitCode.toLowerCase());
         if (sameCode) fail(`Another vehicle already uses call sign ${value.unitCode}.`);
         const currentTeam = existing?.teamId || null;
+        // The station page locks the status while the vehicle's team is on an incident; other clients get the same rule.
+        if (currentTeam && value.status !== (existing.status || 'READY') && hasActiveAssignment(state, currentTeam)) {
+          fail(`${agency.teams?.[currentTeam]?.name || 'This vehicle\'s team'} is on an active assignment. Finish it before changing the vehicle's status.`);
+        }
         const targetTeam = requestedTeam === undefined ? currentTeam : requestedTeam;
         if (targetTeam && targetTeam === currentTeam && existing.stationId !== value.stationId) {
           fail(`This vehicle is used by ${agency.teams?.[currentTeam]?.name || 'a team'}. Remove it from the team before moving it to another station.`);
